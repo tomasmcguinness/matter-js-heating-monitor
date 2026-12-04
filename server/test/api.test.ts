@@ -1,0 +1,195 @@
+// The HTTP API through fastify.inject: the firmware's paths, status codes,
+// error texts and JSON shapes, and the MCP endpoint over recorded history.
+
+import { afterEach, describe, expect, it } from 'vitest'
+import path from 'node:path'
+import type { FastifyInstance } from 'fastify'
+import type { HeatingConfig } from '../src/config.js'
+import { Monitor } from '../src/monitor.js'
+import { buildServer } from '../src/api/http.js'
+import { H, KIND_HOME, fieldCount } from '../src/storage/index.js'
+import { at, freezeAt, tmpDir } from './helpers.js'
+
+let app: FastifyInstance | undefined
+afterEach(async () => {
+  await app?.close()
+  app = undefined
+})
+
+async function server() {
+  const dataDir = await tmpDir()
+  const config: HeatingConfig = {
+    httpPort: 0,
+    httpHost: '127.0.0.1',
+    timezone: 'Europe/London',
+    dataDir,
+    storage: { driver: 'json' },
+    uiDir: path.join(dataDir, 'no-ui'),
+    matter: { enabled: false, fabricLabel: 'test', fabricId: 1, port: 0, regulatoryCountryCode: 'XX' },
+    name: 'Heating Monitor',
+    mdns: { hostname: '' },
+    deviceId: 'heating_monitor_test',
+  }
+  const monitor = new Monitor(config)
+  await monitor.load()
+  app = await buildServer(monitor)
+  return { app, monitor }
+}
+
+const json = (body: unknown) => ({ headers: { 'content-type': 'application/json' }, payload: JSON.stringify(body) })
+
+describe('REST API', () => {
+  it('manages radiators and rooms with the firmware status codes', async () => {
+    const { app } = await server()
+    const rad = { name: 'Bay', type: 1, output: 1500, flowSensorNodeId: 0, flowSensorEndpointId: 0, returnSensorNodeId: 0, returnSensorEndpointId: 0 }
+    let r = await app.inject({ method: 'POST', url: '/api/radiators', ...json(rad) })
+    expect([r.statusCode, r.json()]).toEqual([200, { radiatorId: 1 }])
+
+    const room = { name: 'lounge', targetTemperature: 2100, temperatureSensorNodeId: 0, temperatureSensorEndpointId: 0, radiatorIds: [1] }
+    r = await app.inject({ method: 'POST', url: '/api/rooms', ...json(room) })
+    expect([r.statusCode, r.json()]).toEqual([200, { roomId: 1 }])
+    await app.inject({ method: 'POST', url: '/api/rooms', ...json({ ...room, name: 'Attic', radiatorIds: [] }) })
+
+    r = await app.inject({ method: 'POST', url: '/api/rooms', ...json({ name: 'No target' }) })
+    expect([r.statusCode, r.body]).toEqual([400, 'Missing required field'])
+
+    // Sorted by name, case-insensitively.
+    r = await app.inject({ url: '/api/rooms' })
+    expect(r.json().map((x: { name: string }) => x.name)).toEqual(['Attic', 'lounge'])
+    expect(r.json()[1]).toMatchObject({ predictedHeatLoss: 0, measuredHeatLoss: null, radiators: [{ radiatorId: 1, name: 'Bay' }] })
+
+    r = await app.inject({ url: '/api/radiators/1' })
+    expect(r.json()).toMatchObject({ roomId: 1, roomName: 'lounge', roomTemperature: null, output: 1500 })
+
+    r = await app.inject({ method: 'PUT', url: '/api/radiators/1', ...json({ ...rad, output: 1600 }) })
+    expect([r.statusCode, r.body]).toEqual([201, ''])
+    r = await app.inject({ method: 'PUT', url: '/api/rooms/1', ...json({ ...room, targetTemperature: 2000 }) })
+    expect([r.statusCode, r.body]).toEqual([200, 'Updated'])
+    expect((await app.inject({ url: '/api/rooms/1' })).json()).toMatchObject({ targetTemperature: 2000, mqttName: '' })
+
+    r = await app.inject({ method: 'DELETE', url: '/api/radiators/9' })
+    expect([r.statusCode, r.body]).toEqual([400, 'Failed to remove radiator'])
+    r = await app.inject({ method: 'DELETE', url: '/api/radiators/1' })
+    expect([r.statusCode, r.body]).toEqual([200, 'Done'])
+    r = await app.inject({ method: 'POST', url: '/api/reset' })
+    expect([r.statusCode, (await app.inject({ url: '/api/rooms' })).json()]).toEqual([200, []])
+  })
+
+  it('validates the home picks and the settings', async () => {
+    const { app } = await server()
+    let r = await app.inject({ method: 'PUT', url: '/api/home', ...json({ outdoorTemperatureSensorNodeId: 1 }) })
+    expect([r.statusCode, r.body]).toEqual([400, 'Missing or invalid field'])
+    const pairs = ['outdoorTemperatureSensor', 'flowTemperatureSensor', 'returnTemperatureSensor', 'flowRateSensor', 'electricalMeter', 'heatMeter']
+    const home = Object.fromEntries(pairs.flatMap(p => [[`${p}NodeId`, 0], [`${p}EndpointId`, 0]]))
+    r = await app.inject({ method: 'PUT', url: '/api/home', ...json({ ...home, loggingIntervalSeconds: 10 }) })
+    expect([r.statusCode, r.body]).toEqual([201, 'ADDED'])
+    expect((await app.inject({ url: '/api/home' })).json()).toMatchObject({ loggingIntervalSeconds: 10, outdoorTemperature: null })
+
+    r = await app.inject({ method: 'PUT', url: '/api/mqtt/config', ...json({ url: 'http://nope' }) })
+    expect(r.statusCode).toBe(400)
+    r = await app.inject({ method: 'PUT', url: '/api/emoncms/config', ...json({ interval_s: 5 }) })
+    expect(r.statusCode).toBe(400)
+    r = await app.inject({ method: 'PUT', url: '/api/time/config', ...json({ zone: 'Mars/Olympus_Mons' }) })
+    expect(r.statusCode).toBe(400)
+    r = await app.inject({ method: 'PUT', url: '/api/time/config', ...json({ zone: 'Europe/Paris' }) })
+    expect(r.json()).toMatchObject({ zone: 'Europe/Paris', active_zone: 'Europe/London' })
+
+    r = await app.inject({ method: 'POST', url: '/api/rooms', headers: { 'content-type': 'application/json' }, payload: '{nope' })
+    expect([r.statusCode, r.body]).toEqual([400, 'Invalid JSON'])
+    r = await app.inject({ url: '/api/nope' })
+    expect([r.statusCode, r.body]).toEqual([404, 'No such endpoint: /api/nope'])
+  })
+
+  it('reports history errors as JSON', async () => {
+    const { app } = await server()
+    expect((await app.inject({ url: '/api/history?date=2026-02-30' })).json()).toEqual({ error: 'bad or missing date' })
+    expect((await app.inject({ url: '/api/history/room?date=2026-01-15' })).json()).toEqual({ error: 'bad or missing id' })
+    expect((await app.inject({ url: '/api/history/subscriptions?date=x' })).json()).toEqual({ error: 'bad date' })
+    const r = await app.inject({ url: '/api/history/nope' })
+    expect([r.statusCode, r.json()]).toEqual([404, { error: 'unknown history resource' }])
+    expect((await app.inject({ url: '/api/history/dates' })).json()).toEqual({ storage: 'ok', dates: [] })
+  })
+})
+
+describe('MCP', () => {
+  const rpc = (method: string, params?: unknown, id: number | string = 1) => json({ jsonrpc: '2.0', id, method, params })
+  const toolText = (r: { json(): any }) => JSON.parse(r.json().result.content[0].text)
+
+  /** An hour of heating from 06:00 on 2026-01-15, at 5 s. */
+  async function seeded() {
+    const s = await server()
+    const base = at('2026-01-15')
+    const rows = Array.from({ length: 17280 }, (_, i) => {
+      const row: (number | null)[] = new Array(fieldCount(KIND_HOME)).fill(null)
+      const on = i >= 6 * 720 && i < 7 * 720
+      row[H.heatPowerW] = on ? 3500 : 0
+      row[H.elecPowerW] = on ? 700 : 20
+      row[H.outdoorTempC100] = 400
+      row[H.heatingRunning] = on ? 1 : 0
+      row[H.dhwRunning] = 0
+      return row
+    })
+    await s.monitor.storage.history.putDay(0, '2026-01-15', { kind: KIND_HOME, interval: 5, baseTs: base, rows })
+    return s
+  }
+
+  it('initializes, lists tools with the local zone and refuses GET', async () => {
+    const { app } = await server()
+    let r = await app.inject({ method: 'POST', url: '/mcp', ...rpc('initialize', { protocolVersion: '2025-03-26' }) })
+    expect(r.json().result).toMatchObject({ protocolVersion: '2025-03-26', serverInfo: { name: 'heating-monitor' } })
+    r = await app.inject({ method: 'POST', url: '/mcp', ...rpc('tools/list') })
+    const tools = r.json().result.tools
+    expect(tools.map((t: { name: string }) => t.name)).toEqual(['list_series', 'get_series', 'summarise_cycles', 'compare_periods', 'list_rooms'])
+    expect(JSON.stringify(tools)).not.toContain('{{LOCAL_ZONE}}')
+    expect(tools[1].inputSchema.properties.timezone.enum).toEqual(['Europe/London', 'UTC'])
+
+    r = await app.inject({ method: 'POST', url: '/mcp', ...json({ jsonrpc: '2.0', method: 'notifications/initialized' }) })
+    expect(r.statusCode).toBe(202)
+    r = await app.inject({ method: 'POST', url: '/mcp', headers: { 'content-type': 'application/json' }, payload: '{nope' })
+    expect([r.statusCode, r.json().error.code]).toEqual([400, -32700])
+    r = await app.inject({ method: 'POST', url: '/mcp', ...rpc('nope') })
+    expect(r.json().error.code).toBe(-32601)
+    r = await app.inject({ url: '/mcp' })
+    expect([r.statusCode, r.headers.allow]).toEqual([405, 'POST'])
+  })
+
+  it('summarises cycles and returns series from recorded history', async () => {
+    freezeAt('2026-01-16')
+    const { app } = await seeded()
+    let r = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      ...rpc('tools/call', { name: 'summarise_cycles', arguments: { start: '2026-01-15', end: '2026-01-16' } }),
+    })
+    const cycles = toolText(r)
+    expect(cycles.summary).toMatchObject({ runs: 1, heating_runs: 1, cop_heating: 5, mean_outdoor_c: 4, data_coverage_pct: 100 })
+    expect(cycles.runs[0]).toMatchObject({ start: '2026-01-15T06:00:00+00:00', end: '2026-01-15T07:00:00+00:00', mode: 'heating', duration_min: 60 })
+
+    r = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      ...rpc('tools/call', { name: 'get_series', arguments: { series: ['electrical_input_w'], start: '2026-01-15T06:00', end: '2026-01-15T08:00', interval_seconds: 3600 } }),
+    })
+    // Fixed decimals as the firmware printed them.
+    expect(r.json().result.content[0].text).toContain('"electrical_input_w":[700.0,20.0]')
+
+    r = await app.inject({ method: 'POST', url: '/mcp', ...rpc('tools/call', { name: 'list_series' }) })
+    expect(toolText(r)).toMatchObject({ native_interval_seconds: 5, earliest: '2026-01-15T00:00:00+00:00', latest: '2026-01-16T00:00:00+00:00' })
+  })
+
+  it('reports argument problems as tool errors the model can act on', async () => {
+    const { app } = await server()
+    const call = (name: string, args: unknown) => app.inject({ method: 'POST', url: '/mcp', ...rpc('tools/call', { name, arguments: args }) })
+    let r = await call('get_series', { series: ['nope'], start: '2026-01-15', end: '2026-01-16' })
+    expect(r.json().result.isError).toBe(true)
+    expect(r.json().result.content[0].text).toMatch(/^Unknown series "nope"/)
+    r = await call('summarise_cycles', { start: '2026-01-01', end: '2026-03-01' })
+    expect(r.json().result.content[0].text).toMatch(/longer than 31 days/)
+    r = await call('summarise_cycles', { start: '2026-01-01', end: '2026-01-02', timezone: 'America/New_York' })
+    expect(r.json().result.content[0].text).toMatch(/only knows the timezones Europe\/London and UTC/)
+    r = await call('compare_periods', { period_a: { start: '2026-01-01', end: '2026-01-02' }, period_b: { start: 'x', end: 'y' } })
+    expect(r.json().result.content[0].text).toMatch(/^period_b: /)
+    r = await call('nope', {})
+    expect(r.json().error).toEqual({ code: -32602, message: 'Unknown tool' })
+  })
+})

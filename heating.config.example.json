@@ -1,0 +1,14 @@
+{
+  "httpPort": 8080,
+  "timezone": "Europe/London",
+  "dataDir": "./data",
+  "name": "Heating Monitor",
+  "mdns": { "hostname": "heating-monitor" },
+  "deviceId": "",
+  "matter": {
+    "fabricLabel": "Heating Monitor",
+    "fabricId": 112233,
+    "port": 5580,
+    "regulatoryCountryCode": "GB"
+  }
+}

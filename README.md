@@ -1,0 +1,191 @@
+# Heating Monitor (matter.js)
+
+A portable port of the ESP32-S3 Heating Monitor. It runs anywhere Node.js does: a PC, a Raspberry Pi or Docker.
+
+It:
+
+1. Acts as a **Matter controller**. It commissions temperature sensors, a heat meter, an electricity meter, a heat pump (thermostat and hot-water tank) and a commodity price source, and subscribes to them. Matter support comes from [matter.js](https://github.com/matter-js/matter.js).
+2. Works out each **radiator's output** from its flow and return temperatures, each **room's heat loss** (predicted from the survey figure, measured from the radiators) and the heat pump's **COP**, split between space heating and hot water.
+3. Records **history** every few seconds for the home, each room and each radiator, with daily energy and COP totals.
+4. Publishes to **Home Assistant** over MQTT (with discovery), uploads to **emoncms**, and serves an **MCP server** so an assistant can answer questions about cycling and COP.
+
+The React UI is the firmware's UI, unchanged apart from its Vite config. REST paths, JSON shapes and units match the firmware, so the UI and the iOS companion app work against either.
+
+## Quick start
+
+```bash
+npm install
+npm run build        # builds ui/dist and server/dist
+npm start            # http://localhost:8080
+```
+
+For development, run the API with reload and the Vite UI against it:
+
+```bash
+npm run dev          # API on :8080 (tsx watch)
+npm run dev:ui       # UI on :5173, proxying /api, /ws and /mcp to :8080
+```
+
+Set `HEATING_URL=http://<board-ip>` before `npm run dev:ui` to point the UI at a real ESP32 instead.
+
+### Try it without hardware
+
+```bash
+npm run fake-devices   # prints a manual pairing code
+```
+
+This starts one simulated Matter node with an endpoint for everything the monitor reads:
+
+| Endpoint | Device | |
+|---|---|---|
+| 1 | Temperature sensor (770) | Outdoor |
+| 2 | Temperature sensor | Lounge |
+| 3, 4 | Temperature sensors | Lounge radiator flow and return |
+| 5 | Electrical sensor (1296) | Heat pump electricity: power, voltage, current |
+| 6 | Heat meter (0xFFF10001) | Flow, flow and return temperature, heat power |
+| 7 | Heat pump (777) | The node to pick as the heat pump |
+| 8 | Thermostat (769) | Space heating |
+| 9 | Water heater (1295) | Hot water |
+| 10 | Electrical energy tariff (1299) | Commodity price, stepping every half hour |
+
+The heat pump cycles through heating, an off gap, hot water and another gap, and the readings follow. `--speed` compresses the hour-long cycle; the default 10 runs it in 6 minutes.
+
+1. Open **Devices → Add device** and enter the pairing code.
+2. On **Home**, pick the outdoor sensor, electricity meter, heat meter, heat pump and commodity price.
+3. Add a radiator using endpoints 3 and 4, and a room using endpoint 2 that contains the radiator.
+
+Live COP, radiator output and heat loss then appear on the home page, and history starts filling after a minute.
+
+## Configuration
+
+Settings are applied in this order, each overriding the one before:
+
+1. Defaults.
+2. A JSON file: `$HEATING_CONFIG`, else `./heating.config.json`. See [`heating.config.example.json`](heating.config.example.json).
+3. Environment variables.
+
+| Variable | Default | |
+|---|---|---|
+| `HEATING_HTTP_PORT` | 8080 | UI, REST, `/ws`, `/mcp` |
+| `HEATING_HTTP_HOST` | 0.0.0.0 | |
+| `HEATING_DATA_DIR` | `./data` | All persisted data (see below) |
+| `HEATING_TZ` | `Europe/London` | Zone used until one is saved on the Settings page |
+| `HEATING_MDNS_HOSTNAME` | heating-monitor | Served as `<name>.local` (plus an `_http._tcp` service); empty disables |
+| `HEATING_DEVICE_ID` | derived from the host name | Home Assistant device id (the firmware used its MAC) |
+| `HEATING_MATTER` | 1 | `0` runs without the Matter controller |
+| `HEATING_MATTER_PORT` | 5580 | Matter operational UDP port |
+| `HEATING_UI_DIR` | `ui/dist` | Built UI to serve |
+| `HEATING_LOG_LEVEL` | info | App log level |
+| `MATTER_LOG_LEVEL` | notice | matter.js log level |
+
+MQTT, emoncms and the time zone are set on the Settings page, as on the firmware.
+
+The controller needs mDNS (UDP 5353) and IPv6 link-local on the LAN, as any Matter controller does. In Docker, use `--network host`. Thread devices need a Thread border router on the LAN, just as the ESP32 did.
+
+## Storage
+
+All data is JSON under `HEATING_DATA_DIR`. Domain code only ever sees the interfaces in [`server/src/storage/types.ts`](server/src/storage/types.ts), so a database can replace the files by implementing `Storage` and adding a driver to `createStorage()`.
+
+```
+config/nodes.json, rooms.json, radiators.json, home.json, settings-<mqtt|emoncms|time>.json
+history/home/<date>.ndjson       one header line, then one row per slot (the firmware's record fields, null = no reading)
+history/room-<id>/<date>.ndjson
+history/rad-<id>/<date>.ndjson
+cache/cop-totals.json            per-day heating / hot-water energy, rebuilt from history when missing
+subs/<date>.ndjson               subscription log (Diagnostics page)
+matter/                          matter.js fabric + peer storage
+```
+
+## Moving from the ESP32
+
+Three importers carry everything over. Run them with the server stopped. Each has `--dry-run`.
+
+1. **Dump the ESP32's NVS partition.** It holds the fabric's private keys, so keep the file safe; `*.bin` is git-ignored.
+
+   ```bash
+   esptool.py --chip esp32s3 -p <port> read_flash 0x10000 0xC000 nvs.bin
+   ```
+
+2. **Configuration:** the paired nodes (names, endpoints, device types), rooms, radiators, the home's sensor picks, and the MQTT, emoncms and time settings.
+
+   ```bash
+   npm run import-nvs -- nvs.bin
+   ```
+
+3. **History:** copy the SD card's files somewhere (or mount the card), then:
+
+   ```bash
+   npm run import-sd -- /path/to/sdcard
+   ```
+
+   This imports the day files (`home-<date>`, `room-<id>/`, `rad-<id>/`) and the subscription logs (`subs/`). The COP totals cache is rebuilt from the imported days on the next start. Days already present are kept unless you pass `--overwrite`.
+
+4. **The Matter fabric**, so the devices keep working without being re-commissioned:
+
+   ```bash
+   npm run import-fabric -- nvs.bin --dry-run   # report only
+   ```
+
+   The dry run reports the fabric, whether the CA keys and IPK verify, which devices are advertising, and whether the ESP32 is still acting as controller.
+
+   **Power the ESP32 off, or reflash it.** Two controllers with the same identity on one fabric interfere with each other, so the import refuses to run while it can see the ESP32. Then run it for real:
+
+   ```bash
+   npm run import-fabric -- nvs.bin
+   ```
+
+   Add `--force` if this server already has a fabric of its own. That fabric is moved aside to `data/matter.bak-<time>`, and devices commissioned into it are lost to this server.
+
+5. **Start the server.** It connects to every device and subscribes.
+
+How the fabric import works:
+- It installs the firmware's root and intermediate CA and the same fabric: fabric ID 1, controller node ID 112233, IPK and vendor ID. It issues the controller a fresh operational certificate, because esp-matter regenerates its controller key at every boot, so there is no stored key to move.
+- It registers the firmware's devices as commissioned peers. Matter node IDs continue from the firmware's counter.
+- It works with esp-matter's default (test) credentials issuer, whose keys live in NVS. Builds that use NVS encryption or a custom issuer can't be imported.
+
+## MCP
+
+`POST /mcp` is a stateless MCP server with the firmware's five read-only tools:
+
+- `list_series`
+- `get_series`
+- `summarise_cycles`: compressor runs, short-cycling, starts per hour, COP by mode
+- `compare_periods`: before/after comparisons
+- `list_rooms`
+
+The tool definitions, limits and output format are the firmware's.
+
+Inspect it with `npx @modelcontextprotocol/inspector`, using the URL `http://localhost:8080/mcp`. To use it from Claude Code, run `claude mcp add --transport http heating http://localhost:8080/mcp`.
+
+## Layout
+
+```
+server/src/
+  main.ts, config.ts, monitor.ts   entry, configuration, composition root
+  matter/controller.ts             matter.js controller: commission, interview, subscriptions, ECM window
+  matter/heatMeterCluster.ts       the custom heat-meter cluster 0xFFF1FC01
+  matter/fabricImport.ts           reads the CA / fabric / IPK / node list out of an NVS dump
+  domain/                          nodes, rooms + radiators, home, heating (attribute handling and
+                                   calculations), calculations, history (logger, totals, API body),
+                                   subscriptionLog, timeSettings, cycles + series (MCP)
+  services/                        mqtt (Home Assistant discovery), emoncms
+  storage/                         interfaces + JSON implementation
+  api/                             Fastify routes (same paths and shapes as the firmware), /ws, /mcp
+  tools/                           import-nvs, import-sd, import-fabric, NVS partition reader
+server/scripts/fakeDevices.ts      simulated Matter devices
+server/test/                       vitest (cycles.test.ts ports the firmware's test_host/test_mcp.c)
+ui/                                React 19 + Vite (from firmware/html_app)
+```
+
+## Differences from the firmware
+
+- **Matter stack.** matter.js replaces esp-matter. The controller uses the `ServerNode` + `ControllerBehavior` API. The ESP32's fabric can be moved across, so devices don't need re-commissioning (see above).
+- **Subscriptions** are kept alive by matter.js (`autoSubscribe`) instead of the firmware's paced subscription manager. The subscription log's established, terminated and failed events come from the peer's connection state.
+- **Commissioning.** **Devices → Add device** commissions on-network devices directly. The companion app's API is served unchanged under `/api/companion`.
+- **Radiators** are matched to a temperature report by node *and* endpoint. The firmware matched by node only, so two radiators sharing a multi-endpoint node read the same value.
+- **Missing records.** Reading or updating a room, radiator or node that doesn't exist is a 404. The firmware could dereference NULL.
+- **Ids.** Room and radiator ids are not capped at 255. MCP series ids such as `room_300_temp_c` resolve.
+- **Time.** The OS keeps the clock. The NTP server setting is stored and shown but not used. The time zone saved on the Settings page applies at the next start, as on the firmware.
+- **Home Assistant device id** is derived from the host name (`heating_monitor_<hash>`) instead of the Ethernet MAC. Set `HEATING_DEVICE_ID` to keep the ESP32's id, so Home Assistant sees the same device.
+- **`/api/status`** reports the data directory's filesystem in place of the SD card. Its `device` section maps the ESP32 figures onto the Node process: heap is the V8 heap, "PSRAM" is host memory, and `idf` is the Node.js version.
+- **Dropped firmware internals:** W5500 Ethernet and the patched CHIP platform layer, lwIP patches, SNTP, the SD driver, partitions and OTA, and PSRAM tuning.

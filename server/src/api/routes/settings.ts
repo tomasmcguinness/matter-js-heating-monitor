@@ -1,0 +1,104 @@
+// Settings and status: /api/mqtt/config, /api/emoncms/*, /api/time/config
+// (app_main.cpp) and /api/status (storage/status_api.c).
+
+import os from 'node:os'
+import type { FastifyInstance } from 'fastify'
+import type { Monitor } from '../../monitor.js'
+import { VERSION } from '../../monitor.js'
+import { body } from '../params.js'
+import { sendText } from '../http.js'
+
+/** copy_json_string: absent is "keep"; present must be a string. */
+function strings(b: Record<string, unknown>, keys: string[]): Record<string, string | undefined> | null {
+  const out: Record<string, string | undefined> = {}
+  for (const k of keys) {
+    const v = b[k]
+    if (v === undefined) continue
+    if (typeof v !== 'string') return null
+    out[k] = v
+  }
+  return out
+}
+
+export function registerSettingsRoutes(app: FastifyInstance, monitor: Monitor): void {
+  const { mqtt, emoncms, time } = monitor
+
+  // ---- MQTT ------------------------------------------------------------------------
+  const mqttJson = () => ({
+    url: mqtt.settings.url,
+    username: mqtt.settings.username,
+    password_set: mqtt.settings.password !== '',
+    connected: mqtt.connected,
+  })
+  app.get('/api/mqtt/config', async () => mqttJson())
+  app.put('/api/mqtt/config', async (req, reply) => {
+    const s = strings(body(req), ['url', 'username', 'password'])
+    const bad = 'The URL must be empty or start with mqtt://, and must not contain a username or password.'
+    if (!s) return sendText(reply, 400, bad)
+    const ok = await mqtt.save({
+      url: s.url ?? mqtt.settings.url,
+      username: s.username ?? mqtt.settings.username,
+      // Blank keeps the stored password.
+      password: s.password ?? '',
+    })
+    if (!ok) return sendText(reply, 400, bad)
+    await mqtt.restart()
+    return mqttJson()
+  })
+
+  // ---- emoncms ---------------------------------------------------------------------
+  app.get('/api/emoncms/config', async () => emoncms.configJson())
+  app.put('/api/emoncms/config', async (req, reply) => {
+    const b = body(req)
+    const bad = 'The URL must start with http:// or https://, the node must not be empty and the interval must be between 10 and 3600 seconds.'
+    const s = strings(b, ['base_url', 'api_key', 'node'])
+    if (!s) return sendText(reply, 400, bad)
+    const ok = await emoncms.update({
+      ...s,
+      enabled: typeof b.enabled === 'boolean' ? b.enabled : undefined,
+      interval_s: typeof b.interval_s === 'number' ? Math.trunc(b.interval_s) : undefined,
+    })
+    if (!ok) return sendText(reply, 400, bad)
+    return emoncms.configJson()
+  })
+  app.get('/api/emoncms/status', async () => emoncms.statusJson())
+  app.post('/api/emoncms/test', async (_req, reply) => {
+    const t = await emoncms.test()
+    // Nothing was sent, and `response` says why.
+    if (!t.sent) reply.code(409)
+    return t.result
+  })
+
+  // ---- time ------------------------------------------------------------------------
+  app.get('/api/time/config', async () => time.json())
+  app.put('/api/time/config', async (req, reply) => {
+    const s = strings(body(req), ['zone', 'ntp_server'])
+    if (!s || !(await time.update({ zone: s.zone, ntp_server: s.ntp_server }))) {
+      return sendText(reply, 400, 'The time zone must be one of those listed, and the NTP server a host name or IP address with no spaces.')
+    }
+    return time.json()
+  })
+
+  // ---- status ----------------------------------------------------------------------
+  // The SD card section reports the data directory's filesystem; the device
+  // section maps the ESP32's figures onto the Node process: heap is the V8
+  // heap, "PSRAM" is the host's memory.
+  app.get('/api/status', async () => {
+    const { totalBytes, freeBytes } = await monitor.storage.stats()
+    const mem = process.memoryUsage()
+    const heapFree = Math.max(0, mem.heapTotal - mem.heapUsed)
+    return {
+      sd: { state: 'mounted', capacityBytes: totalBytes, totalBytes, freeBytes },
+      device: {
+        firmware: VERSION,
+        idf: `Node.js ${process.version}`,
+        uptimeSeconds: Math.floor((Date.now() - monitor.startedAt) / 1000),
+        freeHeap: heapFree,
+        minFreeHeap: heapFree,
+        psramFree: os.freemem(),
+        psramTotal: os.totalmem(),
+        resetReason: 'Power on',
+      },
+    }
+  })
+}

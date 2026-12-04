@@ -1,0 +1,28 @@
+{
+  "name": "matter-js-heating-monitor",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Heating monitor built on matter.js: a Matter controller that subscribes to temperature sensors, a heat meter, an electricity meter and a heat pump, works out radiator output, heat loss and COP, records history, and serves a React UI, MQTT, emoncms and an MCP server.",
+  "type": "module",
+  "workspaces": [
+    "server",
+    "ui"
+  ],
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "build": "npm run build -w ui && npm run build -w server",
+    "start": "npm run start -w server",
+    "dev": "npm run dev -w server",
+    "dev:ui": "npm run dev -w ui",
+    "test": "npm test -w server",
+    "import-sd": "npm run import-sd -w server --",
+    "import-nvs": "npm run import-nvs -w server --",
+    "import-fabric": "npm run import-fabric -w server --",
+    "fake-devices": "npm run fake-devices -w server --"
+  },
+  "overrides": {
+    "vite": "^7.2.4"
+  }
+}
