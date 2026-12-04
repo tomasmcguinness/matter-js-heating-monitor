@@ -26,6 +26,7 @@ import {
   VendorId,
 } from '@matter/main'
 import { NodeConnectionState } from '@matter/node'
+import { MatterModel } from '@matter/model'
 import { FabricAuthority, FabricBuilder, FabricManager } from '@matter/protocol'
 import { FabricId, ManualPairingCodeCodec, QrPairingCodeCodec } from '@matter/types'
 import { asBuffer, nextCertificateIdFor, operationalGroupKey, type FirmwareFabric } from './fabricImport.js'
@@ -131,6 +132,11 @@ export class MatterController {
   async #createNode(controllerExtra: Record<string, unknown> = {}): Promise<ServerNode> {
     const environment = Environment.default
     environment.vars.set('storage.path', this.config.storagePath)
+    // Peers restored from storage are rebuilt before ControllerBehavior (which
+    // installs its `matter` model) starts, so they would get the standard model
+    // and the heat meter's cluster would come up unnamed (cluster$fff1fc01).
+    // Putting the model in the environment first gives every peer the cluster.
+    environment.set(MatterModel, HeatingMatterModel)
     // matter.js logs at debug by default; MATTER_LOG_LEVEL=debug|info|notice|warn|error overrides.
     environment.vars.set('log.level', process.env.MATTER_LOG_LEVEL ?? 'notice')
 
