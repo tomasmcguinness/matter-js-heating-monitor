@@ -57,7 +57,19 @@ async function main(argv: string[]) {
   const matterDir = path.join(root, 'matter')
 
   const { describeFabric, readFirmwareFabric, scanFabricNodes } = await import('../matter/fabricImport.js')
-  const fabric = readFirmwareFabric(await readFile(file), { ipk })
+  const image = await readFile(file)
+  const fabric = readFirmwareFabric(image, { ipk })
+  // The heating monitor keeps its device list in matter_nodes, not in the
+  // HEMS's HEM_NodeList / HEM_NodeIdCnt keys the fabric reader looks for.
+  if (fabric.nodeIds.length === 0) {
+    const { parseNvs } = await import('./nvs.js')
+    const { readFirmwareConfig } = await import('./firmwareConfig.js')
+    const nodes = readFirmwareConfig(parseNvs(image)).nodes
+    if (nodes) {
+      fabric.nodeIds = nodes.nodes.map(n => n.nodeId)
+      fabric.nextNodeId = nodes.nextNodeId
+    }
+  }
   console.log('Fabric in the dump:')
   for (const [k, v] of Object.entries(describeFabric(fabric))) console.log(`  ${k.padEnd(20)} ${Array.isArray(v) ? v.join(', ') : v}`)
   if (!fabric.ipkVerified) {
