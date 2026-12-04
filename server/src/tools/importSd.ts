@@ -17,6 +17,11 @@ import { HistoryTotals } from '../domain/history.js'
 
 export const HISTORY_MAGIC = 0x31534d48 // 'HMS1'
 export const HISTORY_VERSION = 2
+// Firmware with the defrost flag (feature/ufh-emitters) widened the home record
+// to 40 bytes as version 3. Its first 28 bytes are the version 2 record, so the
+// importer keeps those and drops the appended fields (defrosting and spares).
+const HISTORY_HOME_V3_VERSION = 3
+const HISTORY_HOME_V3_RECORD_SIZE = 40
 const HISTORY_HEADER_SIZE = 16
 const RECORD_SIZE: Record<SeriesKind, number> = { [KIND_HOME]: 28, [KIND_ROOM]: 8, [KIND_RADIATOR]: 8 }
 
@@ -33,15 +38,18 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
  * fields) meaning no reading. null if it is not a file this format describes.
  */
 export function parseHistoryFile(buf: Buffer, expectKind?: SeriesKind): SeriesDay | null {
-  if (buf.length < HISTORY_HEADER_SIZE || buf.readUInt32LE(0) !== HISTORY_MAGIC || buf.readUInt8(4) !== HISTORY_VERSION) return null
+  if (buf.length < HISTORY_HEADER_SIZE || buf.readUInt32LE(0) !== HISTORY_MAGIC) return null
+  const version = buf.readUInt8(4)
   const kind = buf.readUInt8(5) as SeriesKind
   const interval = buf.readUInt16LE(6)
   const baseTs = buf.readUInt32LE(8)
   const recordSize = buf.readUInt16LE(12)
-  if (!(kind in RECORD_SIZE) || (expectKind !== undefined && kind !== expectKind)) return null
-  if (recordSize !== RECORD_SIZE[kind] || interval === 0) return null
+  if (!(kind in RECORD_SIZE) || (expectKind !== undefined && kind !== expectKind) || interval === 0) return null
+  const v2 = version === HISTORY_VERSION && recordSize === RECORD_SIZE[kind]
+  const homeV3 = kind === KIND_HOME && version === HISTORY_HOME_V3_VERSION && recordSize === HISTORY_HOME_V3_RECORD_SIZE
+  if (!v2 && !homeV3) return null
   const mask = UNSIGNED_MASK[kind]
-  const fields = recordSize / 2
+  const fields = RECORD_SIZE[kind] / 2
   const rows: (number | null)[][] = []
   // A record cut short by a power cut mid-write is dropped.
   for (let off = HISTORY_HEADER_SIZE; off + recordSize <= buf.length; off += recordSize) {

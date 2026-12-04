@@ -110,8 +110,8 @@ describe('NVS configuration', () => {
 
 const DATE = '2026-01-15'
 
-function dayFile(kind: number, baseTs: number, records: number[][], unsignedMask = 0): Buffer {
-  const p = new Packer().u32(HISTORY_MAGIC).u8(2).u8(kind).u16(5).u32(baseTs).u16(records[0].length * 2).u16(0)
+function dayFile(kind: number, baseTs: number, records: number[][], unsignedMask = 0, version = 2): Buffer {
+  const p = new Packer().u32(HISTORY_MAGIC).u8(version).u8(kind).u16(5).u32(baseTs).u16(records[0].length * 2).u16(0)
   for (const r of records) r.forEach((v, i) => ((unsignedMask >> i) & 1 ? p.u16(v) : p.i16(v)))
   return p.buf
 }
@@ -126,6 +126,16 @@ describe('SD card import', () => {
     expect(parseHistoryFile(dayFile(KIND_HOME, at(DATE), [rec], 0x0610), KIND_ROOM)).toBeNull()
     expect(parseHistoryFile(Buffer.alloc(32))).toBeNull()
     expect(parseHistoryFile(dayFile(KIND_ROOM, at(DATE), [[1, 2, 3]]))).toBeNull()
+  })
+
+  it('reads version 3 home files, keeping the version 2 fields', () => {
+    // Version 3 appends defrosting and five spares to the 14 version 2 fields.
+    const rec = [3500, 700, 3500, 3000, 1000, -32768, 2000, 500, 0, 2300, 0xffff, 1, 6500, -32768, 1, 0, 0, 0, 0, 0]
+    const day = parseHistoryFile(dayFile(KIND_HOME, at(DATE), [rec, rec], 0x0610, 3), KIND_HOME)!
+    expect(day.rows).toHaveLength(2)
+    expect(day.rows[1]).toEqual([3500, 700, 3500, 3000, 1000, null, 2000, 500, 0, 2300, null, 1, 6500, null])
+    // Version 3 is only the home record's; a version 3 room file is not this format.
+    expect(parseHistoryFile(dayFile(KIND_ROOM, at(DATE), [[1, 2, 3, 4]], 0, 3))).toBeNull()
   })
 
   it('decodes subscription logs', () => {

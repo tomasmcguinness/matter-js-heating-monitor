@@ -118,7 +118,7 @@ Three importers carry everything over. Run them with the server stopped. Each ha
    npm run import-sd -- /path/to/sdcard
    ```
 
-   This imports the day files (`home-<date>`, `room-<id>/`, `rad-<id>/`) and the subscription logs (`subs/`). The COP totals cache is rebuilt from the imported days on the next start. Days already present are kept unless you pass `--overwrite`.
+   This imports the day files (`home-<date>`, `room-<id>/`, `rad-<id>/`) and the subscription logs (`subs/`). The COP totals cache is rebuilt from the imported days on the next start. Days already present are kept unless you pass `--overwrite`. Home days from firmware with the defrost flag (format version 3) are read too; the port keeps their original 14 fields and drops the defrost flag.
 
 4. **The Matter fabric**, so the devices keep working without being re-commissioned:
 
