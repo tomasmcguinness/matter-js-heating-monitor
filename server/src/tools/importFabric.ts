@@ -17,6 +17,7 @@
 import { existsSync } from 'node:fs'
 import { readdir, readFile, rename } from 'node:fs/promises'
 import path from 'node:path'
+import { cliPath } from './cliPath.js'
 
 function usage(): never {
   console.log(
@@ -53,11 +54,11 @@ async function main(argv: string[]) {
   const { loadConfig } = await import('../config.js')
   const config = loadConfig()
   process.env.TZ = config.timezone
-  const root = path.resolve(dataDir ?? config.dataDir)
+  const root = dataDir ? cliPath(dataDir) : path.resolve(config.dataDir)
   const matterDir = path.join(root, 'matter')
 
   const { describeFabric, readFirmwareFabric, scanFabricNodes } = await import('../matter/fabricImport.js')
-  const image = await readFile(file)
+  const image = await readFile(cliPath(file))
   const fabric = readFirmwareFabric(image, { ipk })
   // The heating monitor keeps its device list in matter_nodes, not in the
   // HEMS's HEM_NodeList / HEM_NodeIdCnt keys the fabric reader looks for.

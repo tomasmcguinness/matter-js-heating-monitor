@@ -14,6 +14,8 @@
 
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { stat } from 'node:fs/promises'
+import { cliPath } from './cliPath.js'
 import { KIND_HOME, KIND_RADIATOR, KIND_ROOM, UNSIGNED_MASK, type SeriesDay, type SeriesKind, type Storage, type SubscriptionEvent } from '../storage/types.js'
 import { HistoryTotals } from '../domain/history.js'
 import { Comfort } from '../domain/comfort.js'
@@ -240,14 +242,23 @@ async function main(argv: string[]) {
     else if (a === '--overwrite') overwrite = true
     else if (a === '--dry-run') dryRun = true
     else if (a === '-h' || a === '--help') usage()
-    else roots.push(a)
+    else roots.push(cliPath(a))
   }
   if (!roots.length) usage()
 
   const { loadConfig } = await import('../config.js')
   const config = loadConfig()
   const { createStorage } = await import('../storage/index.js')
-  const storage = createStorage({ driver: 'json', dataDir: path.resolve(dataDir ?? config.dataDir) })
+  const dir = dataDir ? cliPath(dataDir) : path.resolve(config.dataDir)
+  for (const root of roots) {
+    const isDir = await stat(root).then(s => s.isDirectory(), () => false)
+    if (!isDir) throw new Error(`${root} is not a folder`)
+    if (!(await findSdFiles(root)).length) {
+      throw new Error(`Nothing to import under ${root}: expected home-<date> files, room-<id>/, rad-<id>/, subs/ or balance/ folders of <date> files`)
+    }
+  }
+  console.log(`Importing ${roots.join(', ')} into ${dir}`)
+  const storage = createStorage({ driver: 'json', dataDir: dir })
 
   const counts = await importDirs(storage, roots, { overwrite, dryRun })
   console.log(

@@ -15,6 +15,7 @@
 
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
+import { cliPath } from './cliPath.js'
 
 function usage(): never {
   console.log(
@@ -42,10 +43,10 @@ async function main(argv: string[]) {
 
   const { loadConfig } = await import('../config.js')
   const config = loadConfig()
-  const root = path.resolve(dataDir ?? config.dataDir)
+  const root = dataDir ? cliPath(dataDir) : path.resolve(config.dataDir)
   const { parseNvs } = await import('./nvs.js')
   const { readFirmwareConfig } = await import('./firmwareConfig.js')
-  const fw = readFirmwareConfig(parseNvs(await readFile(file)))
+  const fw = readFirmwareConfig(parseNvs(await readFile(cliPath(file))))
 
   console.log('In the dump:')
   console.log(`  nodes       ${fw.nodes ? `${fw.nodes.nodes.length} (next id ${fw.nodes.nextNodeId})` : 'none'}`)
