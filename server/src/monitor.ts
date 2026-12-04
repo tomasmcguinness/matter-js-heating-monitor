@@ -13,11 +13,14 @@ import { RadiatorRegistry, RoomRegistry } from './domain/rooms.js'
 import { CommodityPriceReadings, HeatPumpReadings, HomeState } from './domain/home.js'
 import { Heating } from './domain/heating.js'
 import { HistoryLogger, HistoryTotals } from './domain/history.js'
+import { Comfort } from './domain/comfort.js'
+import { HeatBalance } from './domain/balance.js'
 import { SubscriptionLog, SUBLOG_BOOT } from './domain/subscriptionLog.js'
 import { TimeSettingsStore } from './domain/timeSettings.js'
 import { MatterController } from './matter/controller.js'
 import { MqttService } from './services/mqtt.js'
 import { EmoncmsUploader } from './services/emoncms.js'
+import { MyHeatPumpPusher } from './services/myheatpump.js'
 import { MdnsResponder } from './net/mdnsResponder.js'
 import { log } from './util/log.js'
 
@@ -48,11 +51,14 @@ export class Monitor {
   readonly heating: Heating
   readonly history: HistoryLogger
   readonly totals: HistoryTotals
+  readonly comfort: Comfort
+  readonly balance: HeatBalance
   readonly sublog: SubscriptionLog
   readonly time: TimeSettingsStore
   readonly matter: MatterController
   readonly mqtt: MqttService
   readonly emoncms: EmoncmsUploader
+  readonly myheatpump: MyHeatPumpPusher
   readonly mdns: MdnsResponder
   readonly startedAt = Date.now()
   /** Broadcast hook set by the WebSocket server. */
@@ -76,11 +82,16 @@ export class Monitor {
       publishHome: p => this.mqtt.publishHome(p),
       publishRoom: (r, p) => this.mqtt.publishRoom(r, p),
       publishRadiator: (r, p) => this.mqtt.publishRadiator(r, p),
+      publishConfigPending: () => this.mqtt.publishConfigPending(),
     }
     this.history = new HistoryLogger(this.storage.history, {
       home: () => this.home.live,
       rooms: () =>
-        this.rooms.all.map(r => [r.roomId, r.temperatureSensor.nodeId !== 0 ? this.rooms.live(r.roomId).currentTemperature : null]),
+        this.rooms.all.map(r => [
+          r.roomId,
+          r.temperatureSensor.nodeId !== 0 ? this.rooms.live(r.roomId).currentTemperature : null,
+          r.targetTemperature,
+        ]),
       radiators: () =>
         this.radiators.all.map(r => {
           const l = this.radiators.live(r.radiatorId)
@@ -89,13 +100,35 @@ export class Monitor {
     })
     this.heating.intervals = () => ({ configured: this.history.interval, active: this.history.activeInterval })
     this.totals = new HistoryTotals(this.storage.history, this.storage.caches)
+    this.comfort = new Comfort(this.storage.history, this.storage.caches, id => this.rooms.find(id)?.targetTemperature ?? null)
+    this.balance = new HeatBalance(this.storage.balance)
+    this.history.onSample.push((now, seconds) => this.balance.sample(this.home.live, seconds, now))
     this.sublog = new SubscriptionLog(this.storage.subscriptions)
     this.history.afterFlush.push(
       () => this.sublog.flush(),
       () => this.totals.backfill(),
+      () => this.balance.flush(),
+      () => this.comfort.backfill(),
     )
     this.time = new TimeSettingsStore(cs, config.timezone)
     this.emoncms = new EmoncmsUploader(cs, () => this.home.live, overrides.fetch)
+    this.myheatpump = new MyHeatPumpPusher(
+      cs,
+      {
+        home: () => this.home.live,
+        rooms: () => this.rooms.all,
+        radiators: () => this.radiators.all,
+        roomTemperature: id => {
+          const r = this.rooms.find(id)
+          return r && r.temperatureSensor.nodeId !== 0 ? this.rooms.live(id).currentTemperature : null
+        },
+        radiatorTemperatures: id => {
+          const l = this.radiators.live(id)
+          return { flow: l.flowTemp, ret: l.returnTemp }
+        },
+      },
+      overrides.fetch,
+    )
     this.matter = new MatterController(
       { ...config.matter, storagePath: path.join(config.dataDir, 'matter') },
       this.nodes,
@@ -113,6 +146,7 @@ export class Monitor {
     await this.home.load()
     await this.mqtt.load()
     await this.emoncms.load()
+    await this.myheatpump.load()
     await this.time.load()
     if (this.home.config.loggingIntervalSeconds) this.history.setInterval(this.home.config.loggingIntervalSeconds)
     this.heating.updateAllRoomsHeatLoss()
@@ -132,8 +166,10 @@ export class Monitor {
     }
     this.history.start()
     void this.totals.backfill().catch(e => log.warn('monitor', `Totals backfill failed: ${(e as Error).message}`))
+    void this.comfort.backfill().catch(e => log.warn('monitor', `Comfort backfill failed: ${(e as Error).message}`))
     this.mqtt.start()
     this.emoncms.start()
+    this.myheatpump.start()
     try {
       this.mdns.start()
     } catch (e) {
@@ -144,6 +180,7 @@ export class Monitor {
   async stop(): Promise<void> {
     await this.mdns.stop()
     this.emoncms.stop()
+    this.myheatpump.stop()
     this.heating.stop()
     await this.history.stop()
     await this.mqtt.stop()

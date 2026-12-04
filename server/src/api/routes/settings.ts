@@ -69,6 +69,31 @@ export function registerSettingsRoutes(app: FastifyInstance, monitor: Monitor): 
     return t.result
   })
 
+  // ---- MyHeatPump ------------------------------------------------------------------
+  // Fields left out keep their saved values. An empty api_key keeps the stored
+  // key, and "clear_key": true removes it.
+  app.get('/api/myheatpump/config', async () => monitor.myheatpump.configJson())
+  app.put('/api/myheatpump/config', async (req, reply) => {
+    const b = body(req)
+    const bad = 'The URL must be empty or start with http:// or https://, and the interval must be between 10 and 3600 seconds.'
+    const s = strings(b, ['base_url', 'api_key'])
+    if (!s) return sendText(reply, 400, bad)
+    let interval: number | undefined
+    if (typeof b.interval_s === 'number') interval = b.interval_s >= 0 && b.interval_s <= 65535 ? Math.trunc(b.interval_s) : 0
+    const ok = await monitor.myheatpump.update(
+      {
+        base_url: s.base_url,
+        api_key: s.api_key,
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : undefined,
+        interval_s: interval,
+      },
+      b.clear_key === true,
+    )
+    if (!ok) return sendText(reply, 400, bad)
+    return monitor.myheatpump.configJson()
+  })
+  app.get('/api/myheatpump/status', async () => monitor.myheatpump.statusJson())
+
   // ---- time ------------------------------------------------------------------------
   app.get('/api/time/config', async () => time.json())
   app.put('/api/time/config', async (req, reply) => {

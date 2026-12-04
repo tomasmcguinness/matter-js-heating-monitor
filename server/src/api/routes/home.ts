@@ -46,11 +46,23 @@ export function registerHomeRoutes(app: FastifyInstance, monitor: Monitor): void
     if (isNum(b.commodityPriceNodeId) && isNum(b.commodityPriceEndpointId)) {
       c.commodityPrice = ref(b.commodityPriceNodeId, b.commodityPriceEndpointId)
     }
+    // Optional. A new pick's value arrives with its next report; the old sensor's is not this one's.
+    let humidityChanged = false
+    if (isNum(b.outdoorHumiditySensorNodeId) && isNum(b.outdoorHumiditySensorEndpointId)) {
+      const next = ref(b.outdoorHumiditySensorNodeId, b.outdoorHumiditySensorEndpointId)
+      if (next.nodeId !== c.outdoorHumiditySensor.nodeId || next.endpointId !== c.outdoorHumiditySensor.endpointId) {
+        c.outdoorHumiditySensor = next
+        home.live.outdoorHumidity = null
+        humidityChanged = true
+      }
+    }
     if (isNum(b.loggingIntervalSeconds)) history.setInterval(b.loggingIntervalSeconds)
     c.loggingIntervalSeconds = history.interval
     await home.save()
     home.live.outdoorTemperature = nodes.measuredValue(c.outdoorTemperatureSensor.nodeId, c.outdoorTemperatureSensor.endpointId)
     heating.updateAllRoomsHeatLoss()
+    // Its current value from the subscription matter.js already holds.
+    if (humidityChanged && c.outdoorHumiditySensor.nodeId !== 0) monitor.matter.reseed(c.outdoorHumiditySensor.nodeId)
     heating.broadcastHomeState()
     return sendText(reply, 201, 'ADDED')
   })
@@ -73,6 +85,7 @@ export function registerHomeRoutes(app: FastifyInstance, monitor: Monitor): void
     for (const r of monitor.rooms.all) monitor.mqtt.removeRoom(r.roomId, r.mqttName)
     await monitor.radiators.reset()
     await monitor.rooms.reset()
+    monitor.mqtt.markConfigPending()
     heating.broadcastHomeState()
     return sendText(reply, 200, 'Done')
   })

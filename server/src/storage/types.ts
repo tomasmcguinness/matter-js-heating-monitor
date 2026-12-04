@@ -59,6 +59,15 @@ export interface StoredRoom {
   heatLossPerDegree: number
   temperatureSensor: SensorRef
   radiatorIds: number[]
+  /** Percentages of UFH manifolds' output this room takes (firmware NVS rooms/room_ufh). */
+  ufhShares?: UfhShare[]
+}
+
+export interface UfhShare {
+  /** The manifold: a radiator record of type EMITTER_TYPE_UFH_MANIFOLD. */
+  emitterId: number
+  /** Whole percent, 1 to 100. */
+  pct: number
 }
 
 export interface RoomsData {
@@ -75,6 +84,22 @@ export interface StoredRadiator {
   output: number
   flowSensor: SensorRef
   returnSensor: SensorRef
+  /**
+   * UFH manifolds only: the calibration points, sorted by refFlowLph, every one
+   * with ufhLoopCount loops (firmware NVS radiators/ufh_loops).
+   */
+  ufhLoopCount?: number
+  ufhPoints?: UfhPoint[]
+}
+
+/** One manifold calibration point (firmware ufh_point_t). */
+export interface UfhPoint {
+  /** The heat meter's flow when the loops were read, l/h. */
+  refFlowLph: number
+  /** When, unix seconds; 0 if the clock was not set. */
+  calibratedAt: number
+  /** Each loop's flow, 0.1 l/min. */
+  loopFlowDlpm: number[]
 }
 
 export interface RadiatorsData {
@@ -89,6 +114,8 @@ export interface HomeConfig {
   heatMeter: SensorRef
   heatPump: SensorRef
   commodityPrice: SensorRef
+  /** The Humidity Sensor (775) endpoint read as the outdoor humidity. */
+  outdoorHumiditySensor: SensorRef
   /** History sampling interval in seconds; 0 = default. */
   loggingIntervalSeconds: number
 }
@@ -107,12 +134,21 @@ export interface EmoncmsSettings {
   interval_s: number
 }
 
+export interface MyHeatPumpSettings {
+  enabled: boolean
+  /** e.g. http://192.168.1.20:5080; /api/status is appended. Empty means not pushing. */
+  base_url: string
+  /** Sent as X-Api-Key, only when set. Never logged or returned. */
+  api_key: string
+  interval_s: number
+}
+
 export interface TimeSettings {
   zone: string
   ntp_server: string
 }
 
-export type SettingsKind = 'mqtt' | 'emoncms' | 'time'
+export type SettingsKind = 'mqtt' | 'emoncms' | 'time' | 'myheatpump'
 
 export interface ConfigStore {
   getNodes(): Promise<NodesData | null>
@@ -167,6 +203,8 @@ export interface HistoryStore {
   readDay(kind: SeriesKind, id: number, date: string): Promise<SeriesDay | null>
   /** Local dates with data, ascending. */
   listDates(kind: SeriesKind, id: number): Promise<string[]>
+  /** Ids of every room or radiator with any history, ascending. */
+  listIds(kind: SeriesKind): Promise<number[]>
 }
 
 /** Heat and electrical energy in watt-seconds (firmware energy_pair_t). */
@@ -182,14 +220,84 @@ export interface Totals {
   hotWater: EnergyPair
 }
 
+/**
+ * What defrosting used over a stretch of the home series (firmware
+ * history_defrost_t). Part of the Totals, never in addition to them. While
+ * knownSlots is 0 the figures are unknown (no slot recorded the flag), not zero.
+ */
+export interface DefrostTotals {
+  knownSlots: number
+  defrostSlots: number
+  seconds: number
+  /** Defrosts: a flagged slot after an unflagged one. */
+  events: number
+  /** The last known slot's flag, so one defrost over several slots is one event. Not carried across days. */
+  inDefrost: boolean
+  heatWs: number
+  elecWs: number
+}
+
 export interface TotalsCache {
   version: number
-  days: Record<string, Totals>
+  days: Record<string, Totals & { defrost?: DefrostTotals }>
+}
+
+/** One room's time at target for a day (firmware comfort_record_t). */
+export interface ComfortSplit {
+  underS: number
+  onS: number
+  overS: number
+  /** Sum of (temperature - target) in 0.01 degC x seconds over the counted slots. */
+  offsetCs: number
+}
+
+export interface ComfortRecord {
+  roomId: number
+  date: string
+  /** Some slots were judged against the room's current target. */
+  targetEstimated: boolean
+  /** The home day could be read, so `heating` means something. */
+  heatingKnown: boolean
+  all: ComfortSplit
+  heating: ComfortSplit
+}
+
+export interface ComfortCache {
+  version: number
+  /** Completed days summarised; each holds a record per room with a file that day. */
+  days: Record<string, ComfortRecord[]>
 }
 
 export interface CacheStore {
   getTotals(): Promise<TotalsCache | null>
   putTotals(cache: TotalsCache): Promise<void>
+  getComfort(): Promise<ComfortCache | null>
+  putComfort(cache: ComfortCache): Promise<void>
+}
+
+/** One completed heat balance bucket (firmware hb_record_t). Energies in Wh. */
+export interface BalanceRecord {
+  start: number
+  countedSeconds: number
+  unknownSeconds: number
+  heatMeterWh: number
+  radiatorsWh: number
+  ufhWh: number
+}
+
+export interface BalanceDay {
+  /** 600 today; 3600 for the firmware's few hourly version 1 days. */
+  bucketSeconds: number
+  buckets: BalanceRecord[]
+}
+
+/** The heat balance, one file per local day (firmware /sdcard/balance/<date>). */
+export interface BalanceStore {
+  /** Append a bucket to its day; a day with another bucket length is not appended to. */
+  append(date: string, bucketSeconds: number, record: BalanceRecord): Promise<void>
+  /** Replace a whole day (importer). */
+  putDay(date: string, day: BalanceDay): Promise<void>
+  readDay(date: string): Promise<BalanceDay | null>
 }
 
 /** Subscription log event (firmware sublog_record_t). */
@@ -217,6 +325,7 @@ export interface Storage {
   history: HistoryStore
   caches: CacheStore
   subscriptions: SubscriptionLogStore
+  balance: BalanceStore
   /** Where data lives, for logs and the status page. */
   describe(): string
   /** Filesystem stats for the status page, when the backend has any. */
@@ -243,10 +352,18 @@ export const FIELDS: Record<SeriesKind, readonly string[]> = {
     'elecVoltageDv',
     'elecCurrentCa',
     'heatingRunning',
-    'reserved1',
+    'outdoorHumidityC100',
     'reserved2',
+    // Firmware history version 3 appended these. Days recorded before have only
+    // the 14 above, and read back with them null: defrost unknown, not "not defrosting".
+    'defrosting',
+    'reserved3',
+    'reserved4',
+    'reserved5',
+    'reserved6',
+    'reserved7',
   ],
-  [KIND_ROOM]: ['currentTempC100', 'reserved0', 'reserved1', 'reserved2'],
+  [KIND_ROOM]: ['currentTempC100', 'reserved0', 'targetTempC100', 'reserved2'],
   [KIND_RADIATOR]: ['flowTempC100', 'returnTempC100', 'reserved0', 'reserved1'],
 }
 
@@ -264,6 +381,14 @@ export const H = {
   elecVoltageDv: 9,
   elecCurrentCa: 10,
   heatingRunning: 11,
+  outdoorHumidityC100: 12,
+  defrosting: 14,
+} as const
+
+/** rec_room_t field positions. */
+export const R = {
+  currentTempC100: 0,
+  targetTempC100: 2,
 } as const
 
 export const fieldCount = (kind: SeriesKind): number => FIELDS[kind].length

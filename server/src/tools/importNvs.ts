@@ -1,6 +1,7 @@
 // Carry the ESP32 heating monitor's configuration over to this server: paired
 // nodes (names, endpoints, device types), rooms, radiators, the home's sensor
-// picks and the MQTT, emoncms and time settings, all read from its NVS
+// picks, UFH manifold calibrations and room shares, and the MQTT, emoncms,
+// MyHeatPump and time settings, all read from its NVS
 // partition.
 //
 //   npm run import-nvs -- <nvs.bin> [--data <dataDir>] [--dry-run] [--force]
@@ -57,6 +58,15 @@ async function main(argv: string[]) {
   console.log(`  mqtt        ${fw.mqtt ? fw.mqtt.url || '(no broker)' : 'none'}`)
   console.log(`  emoncms     ${fw.emoncms ? `${fw.emoncms.enabled ? 'enabled' : 'disabled'} ${fw.emoncms.base_url ?? ''}` : 'none'}`)
   console.log(`  time zone   ${fw.time?.zone ?? 'none'}`)
+  console.log(`  myheatpump  ${fw.myheatpump ? `${fw.myheatpump.enabled ? 'enabled' : 'disabled'} ${fw.myheatpump.base_url ?? ''}` : 'none'}`)
+  const manifolds = fw.radiators?.radiators.filter(r => r.type === 100) ?? []
+  for (const m of manifolds) console.log(`  UFH ${m.radiatorId} ${m.name}: ${m.ufhPoints?.length ?? 0} calibration point(s), ${m.ufhLoopCount ?? 0} loops`)
+  for (const r of fw.rooms?.rooms ?? []) {
+    if (r.ufhShares?.length) console.log(`  room ${r.roomId} ${r.name} shares: ${r.ufhShares.map(s => `${s.pct}% of ${s.emitterId}`).join(', ')}`)
+  }
+  if (fw.home && fw.home.outdoorHumiditySensor.nodeId !== 0) {
+    console.log(`  humidity    node ${fw.home.outdoorHumiditySensor.nodeId} endpoint ${fw.home.outdoorHumiditySensor.endpointId}`)
+  }
   if (dryRun) {
     console.log('\nDry run: nothing written.')
     return
@@ -80,6 +90,7 @@ async function main(argv: string[]) {
   if (fw.home) await cs.putHome(fw.home)
   if (fw.mqtt) await cs.putSettings('mqtt', fw.mqtt)
   if (fw.emoncms) await cs.putSettings('emoncms', { ...((await cs.getSettings<object>('emoncms')) ?? {}), ...fw.emoncms })
+  if (fw.myheatpump) await cs.putSettings('myheatpump', { ...((await cs.getSettings<object>('myheatpump')) ?? {}), ...fw.myheatpump })
   if (fw.time) await cs.putSettings('time', { ...((await cs.getSettings<object>('time')) ?? {}), ...fw.time })
   console.log(`\nWritten to ${root}.`)
   if (fw.time?.zone) console.log(`The time zone (${fw.time.zone}) applies from the next start.`)

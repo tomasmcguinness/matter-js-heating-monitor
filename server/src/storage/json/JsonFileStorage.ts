@@ -41,6 +41,10 @@ import {
   type SubscriptionEvent,
   type SubscriptionLogStore,
   type TotalsCache,
+  type BalanceDay,
+  type BalanceRecord,
+  type BalanceStore,
+  type ComfortCache,
 } from '../types.js'
 
 function checkDate(date: string): void {
@@ -216,6 +220,21 @@ class JsonHistoryStore implements HistoryStore {
       .filter(isValidDate)
       .sort()
   }
+
+  async listIds(kind: SeriesKind): Promise<number[]> {
+    const prefix = kind === KIND_ROOM ? 'room-' : kind === KIND_RADIATOR ? 'rad-' : null
+    if (!prefix) return []
+    let names: string[]
+    try {
+      names = await fs.readdir(path.join(this.root, 'history'))
+    } catch {
+      return []
+    }
+    return names
+      .filter(n => n.startsWith(prefix) && /^\d+$/.test(n.slice(prefix.length)))
+      .map(n => Number(n.slice(prefix.length)))
+      .sort((a, b) => a - b)
+  }
 }
 
 class JsonConfigStore implements ConfigStore {
@@ -266,6 +285,81 @@ class JsonCacheStore implements CacheStore {
   putTotals(cache: TotalsCache) {
     return writeAtomic(path.join(this.root, 'cache', 'cop-totals.json'), JSON.stringify(cache))
   }
+  getComfort() {
+    return readJson<ComfortCache>(path.join(this.root, 'cache', 'comfort-days.json'))
+  }
+  putComfort(cache: ComfortCache) {
+    return writeAtomic(path.join(this.root, 'cache', 'comfort-days.json'), JSON.stringify(cache))
+  }
+}
+
+/**
+ * balance/<date>.ndjson: a header line ({"bucketSeconds":600}), then one
+ * bucket per line, appended as each completes -- the firmware's
+ * /sdcard/balance/<date> with its fixed records as JSON.
+ */
+class JsonBalanceStore implements BalanceStore {
+  /** Appends to one file are serialised. */
+  #queue = new Map<string, Promise<void>>()
+
+  constructor(private root: string) {}
+
+  private file(date: string) {
+    checkDate(date)
+    return path.join(this.root, 'balance', `${date}.ndjson`)
+  }
+
+  append(date: string, bucketSeconds: number, record: BalanceRecord): Promise<void> {
+    const file = this.file(date)
+    const next = (this.#queue.get(file) ?? Promise.resolve()).then(async () => {
+      const day = await this.readDay(date)
+      if (day) {
+        // A day kept in other buckets is not mixed with these, and a bucket already there is not written twice.
+        if (day.bucketSeconds !== bucketSeconds) return
+        const last = day.buckets[day.buckets.length - 1]
+        if (last && last.start >= record.start) return
+        await fs.appendFile(file, JSON.stringify(record) + '\n')
+        return
+      }
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      await fs.writeFile(file, JSON.stringify({ bucketSeconds }) + '\n' + JSON.stringify(record) + '\n')
+    })
+    const settled = next.catch(() => undefined)
+    this.#queue.set(file, settled)
+    void settled.then(() => {
+      if (this.#queue.get(file) === settled) this.#queue.delete(file)
+    })
+    return next
+  }
+
+  async putDay(date: string, day: BalanceDay): Promise<void> {
+    const lines = [JSON.stringify({ bucketSeconds: day.bucketSeconds }), ...day.buckets.map(b => JSON.stringify(b))]
+    await writeAtomic(this.file(date), lines.join('\n') + '\n')
+  }
+
+  async readDay(date: string): Promise<BalanceDay | null> {
+    if (!isValidDate(date)) return null
+    const text = await readText(this.file(date))
+    if (text === null) return null
+    const lines = text.split('\n')
+    let bucketSeconds: number
+    try {
+      bucketSeconds = (JSON.parse(lines[0]) as { bucketSeconds: number }).bucketSeconds
+    } catch {
+      return null
+    }
+    if (!(bucketSeconds > 0)) return null
+    const buckets: BalanceRecord[] = []
+    for (const line of lines.slice(1)) {
+      if (!line) continue
+      try {
+        buckets.push(JSON.parse(line) as BalanceRecord)
+      } catch {
+        // torn line
+      }
+    }
+    return { bucketSeconds, buckets }
+  }
 }
 
 class JsonSubscriptionLogStore implements SubscriptionLogStore {
@@ -298,19 +392,21 @@ class JsonSubscriptionLogStore implements SubscriptionLogStore {
 }
 
 /** Top-level folders this store owns (the Matter fabric store lives beside them). */
-const OWNED_DIRS = ['config', 'history', 'cache', 'subs']
+const OWNED_DIRS = ['config', 'history', 'cache', 'subs', 'balance']
 
 export class JsonFileStorage implements Storage {
   readonly config: ConfigStore
   readonly history: JsonHistoryStore
   readonly caches: CacheStore
   readonly subscriptions: SubscriptionLogStore
+  readonly balance: BalanceStore
 
   constructor(readonly root: string) {
     this.config = new JsonConfigStore(root)
     this.history = new JsonHistoryStore(root)
     this.caches = new JsonCacheStore(root)
     this.subscriptions = new JsonSubscriptionLogStore(root)
+    this.balance = new JsonBalanceStore(root)
   }
 
   describe(): string {

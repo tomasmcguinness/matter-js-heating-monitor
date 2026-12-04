@@ -29,6 +29,15 @@ export const MCP_SERIES: readonly SeriesDef[] = [
   { id: 'flow_temp_c', name: 'Flow temperature', unit: 'degC', field: H.flowTempC100, divisor: 100, decimals: 2, note: 'Measured at the heat meter.' },
   { id: 'return_temp_c', name: 'Return temperature', unit: 'degC', field: H.returnTempC100, divisor: 100, decimals: 2 },
   { id: 'outdoor_temp_c', name: 'Outdoor temperature', unit: 'degC', field: H.outdoorTempC100, divisor: 100, decimals: 2 },
+  {
+    id: 'outdoor_humidity_pct',
+    name: 'Outdoor relative humidity',
+    unit: '%',
+    field: H.outdoorHumidityC100,
+    divisor: 100,
+    decimals: 1,
+    note: 'From the sensor picked as outdoor humidity. Null on days recorded before it was logged.',
+  },
   { id: 'indoor_temp_c', name: 'Average indoor temperature', unit: 'degC', field: H.averageInternalTempC100, divisor: 100, decimals: 2, note: 'Mean of the rooms that have a sensor.' },
   { id: 'flow_rate_lph', name: 'Flow rate', unit: 'l/h', field: H.flowLph, divisor: 1, decimals: 1 },
   {

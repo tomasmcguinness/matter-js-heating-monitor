@@ -4,10 +4,10 @@ A portable port of the ESP32-S3 Heating Monitor. It runs anywhere Node.js does: 
 
 It:
 
-1. Acts as a **Matter controller**. It commissions temperature sensors, a heat meter, an electricity meter, a heat pump (thermostat and hot-water tank) and a commodity price source, and subscribes to them. Matter support comes from [matter.js](https://github.com/matter-js/matter.js).
-2. Works out each **radiator's output** from its flow and return temperatures, each **room's heat loss** (predicted from the survey figure, measured from the radiators) and the heat pump's **COP**, split between space heating and hot water.
-3. Records **history** every few seconds for the home, each room and each radiator, with daily energy and COP totals.
-4. Publishes to **Home Assistant** over MQTT (with discovery), uploads to **emoncms**, and serves an **MCP server** so an assistant can answer questions about cycling and COP.
+1. Acts as a **Matter controller**. It commissions temperature and humidity sensors, a heat meter, an electricity meter, a heat pump (thermostat, hot-water tank and defrost flag) and a commodity price source, and subscribes to them. Matter support comes from [matter.js](https://github.com/matter-js/matter.js).
+2. Works out each **radiator's output** from its flow and return temperatures, each **UFH manifold's output** from its calibrated loop flows, each **room's heat loss** (predicted from the survey figure, measured from its radiators and its share of the manifolds) and the heat pump's **COP**, split between space heating and hot water. Emitters give no output during a **defrost**.
+3. Records **history** every few seconds for the home, each room and each radiator, with daily energy and COP totals (and what defrosting used), each room's **time at target**, and a **heat balance** of the heat meter against the emitters in 10-minute buckets.
+4. Publishes to **Home Assistant** over MQTT (with discovery and a retained `heating_monitor/config` topic), uploads to **emoncms**, pushes to **MyHeatPump**, and serves an **MCP server** so an assistant can answer questions about cycling and COP.
 
 The React UI is the firmware's UI, unchanged apart from its Vite config. REST paths, JSON shapes and units match the firmware, so the UI and the iOS companion app work against either.
 
@@ -47,12 +47,16 @@ This starts one simulated Matter node with an endpoint for everything the monito
 | 8 | Thermostat (769) | Space heating |
 | 9 | Water heater (1295) | Hot water |
 | 10 | Electrical energy tariff (1299) | Commodity price, stepping every half hour |
+| 11 | Humidity sensor (775) | Outdoor humidity |
+| 12 | Boolean State, labelled "Defrost" | The heat pump's defrost flag |
+| 13, 14 | Temperature sensors | UFH manifold flow and return |
 
-The heat pump cycles through heating, an off gap, hot water and another gap, and the readings follow. `--speed` compresses the hour-long cycle; the default 10 runs it in 6 minutes.
+The heat pump cycles through heating (with a two-minute defrost in each run), an off gap, hot water and another gap, and the readings follow. `--speed` compresses the hour-long cycle; the default 10 runs it in 6 minutes.
 
 1. Open **Devices → Add device** and enter the pairing code.
-2. On **Home**, pick the outdoor sensor, electricity meter, heat meter, heat pump and commodity price.
+2. On **Home**, pick the outdoor sensor and humidity, electricity meter, heat meter, heat pump and commodity price.
 3. Add a radiator using endpoints 3 and 4, and a room using endpoint 2 that contains the radiator.
+4. Optionally add a UFH manifold using endpoints 13 and 14, give the room a share of it, and save a calibration point on the manifold's page during a heating run.
 
 Live COP, radiator output and heat loss then appear on the home page, and history starts filling after a minute.
 
@@ -78,7 +82,7 @@ Settings are applied in this order, each overriding the one before:
 | `HEATING_LOG_LEVEL` | info | App log level |
 | `MATTER_LOG_LEVEL` | notice | matter.js log level |
 
-MQTT, emoncms and the time zone are set on the Settings page, as on the firmware.
+MQTT, emoncms, MyHeatPump and the time zone are set on the Settings page, as on the firmware.
 
 The controller needs mDNS (UDP 5353) and IPv6 link-local on the LAN, as any Matter controller does. In Docker, use `--network host`. Thread devices need a Thread border router on the LAN, just as the ESP32 did.
 
@@ -87,11 +91,13 @@ The controller needs mDNS (UDP 5353) and IPv6 link-local on the LAN, as any Matt
 All data is JSON under `HEATING_DATA_DIR`. Domain code only ever sees the interfaces in [`server/src/storage/types.ts`](server/src/storage/types.ts), so a database can replace the files by implementing `Storage` and adding a driver to `createStorage()`.
 
 ```
-config/nodes.json, rooms.json, radiators.json, home.json, settings-<mqtt|emoncms|time>.json
+config/nodes.json, rooms.json, radiators.json, home.json, settings-<mqtt|emoncms|myheatpump|time>.json
 history/home/<date>.ndjson       one header line, then one row per slot (the firmware's record fields, null = no reading)
 history/room-<id>/<date>.ndjson
 history/rad-<id>/<date>.ndjson
-cache/cop-totals.json            per-day heating / hot-water energy, rebuilt from history when missing
+balance/<date>.ndjson            heat balance: one header line, then one 10-minute bucket per line
+cache/cop-totals.json            per-day heating / hot-water / defrost energy, rebuilt from history when missing
+cache/comfort-days.json          per-room time at target for completed days, rebuilt from history when missing
 subs/<date>.ndjson               subscription log (Diagnostics page)
 matter/                          matter.js fabric + peer storage
 ```
@@ -106,7 +112,7 @@ Three importers carry everything over. Run them with the server stopped. Each ha
    esptool.py --chip esp32s3 -p <port> read_flash 0x10000 0xC000 nvs.bin
    ```
 
-2. **Configuration:** the paired nodes (names, endpoints, device types), rooms, radiators, the home's sensor picks, and the MQTT, emoncms and time settings.
+2. **Configuration:** the paired nodes (names, endpoints, device types), rooms (with their UFH shares), radiators and UFH manifolds (with their calibration points), the home's sensor picks, and the MQTT, emoncms, MyHeatPump and time settings.
 
    ```bash
    npm run import-nvs -- nvs.bin
@@ -118,7 +124,7 @@ Three importers carry everything over. Run them with the server stopped. Each ha
    npm run import-sd -- /path/to/sdcard
    ```
 
-   This imports the day files (`home-<date>`, `room-<id>/`, `rad-<id>/`) and the subscription logs (`subs/`). The COP totals cache is rebuilt from the imported days on the next start. Days already present are kept unless you pass `--overwrite`. Home days from firmware with the defrost flag (format version 3) are read too; the port keeps their original 14 fields and drops the defrost flag.
+   This imports the day files (`home-<date>`, `room-<id>/`, `rad-<id>/`), the heat balance (`balance/`) and the subscription logs (`subs/`). Home days in either record layout (version 2, or version 3 with the defrost flag) are read; version 2 days read back with the newer fields null. The COP totals and comfort caches (`cop-totals`, `comfort-days`) are rebuilt from the imported days on the next start, and the `sensor-*` files are skipped. Days already present are kept unless you pass `--overwrite`.
 
 4. **The Matter fabric**, so the devices keep working without being re-commissioned:
 
@@ -166,14 +172,16 @@ server/src/
   matter/heatMeterCluster.ts       the custom heat-meter cluster 0xFFF1FC01
   matter/fabricImport.ts           reads the CA / fabric / IPK / node list out of an NVS dump
   domain/                          nodes, rooms + radiators, home, heating (attribute handling and
-                                   calculations), calculations, history (logger, totals, API body),
+                                   calculations), calculations, ufh (manifold curve and output),
+                                   history (logger, totals, defrost, API body), comfort, balance,
                                    subscriptionLog, timeSettings, cycles + series (MCP)
-  services/                        mqtt (Home Assistant discovery), emoncms
+  services/                        mqtt (Home Assistant discovery, config topic), emoncms, myheatpump
   storage/                         interfaces + JSON implementation
   api/                             Fastify routes (same paths and shapes as the firmware), /ws, /mcp
   tools/                           import-nvs, import-sd, import-fabric, NVS partition reader
 server/scripts/fakeDevices.ts      simulated Matter devices
-server/test/                       vitest (cycles.test.ts ports the firmware's test_host/test_mcp.c)
+server/test/                       vitest (cycles.test.ts ports test_host/test_mcp.c; ufh.test.ts ports
+                                   test_ufh_curve.c, test_heat_balance.c, test_totals.c and test_comfort.c)
 ui/                                React 19 + Vite (from firmware/html_app)
 ```
 
@@ -184,6 +192,10 @@ ui/                                React 19 + Vite (from firmware/html_app)
 - **Commissioning.** **Devices → Add device** commissions on-network devices directly. The companion app's API is served unchanged under `/api/companion`.
 - **Radiators** are matched to a temperature report by node *and* endpoint. The firmware matched by node only, so two radiators sharing a multi-endpoint node read the same value.
 - **Missing records.** Reading or updating a room, radiator or node that doesn't exist is a 404. The firmware could dereference NULL.
+- **History format.** There is no old format to convert: JSON days are read at any width, so `/api/home` always reports `historyNeedsConversion: 0`.
+- **`heating_monitor/config`** is published on the next turn of the event loop after a change. The firmware published it from its next `update_home()`.
+- **Changing the outdoor humidity pick** re-reads the new sensor's value from the subscription matter.js already holds. The firmware resubscribed both nodes.
+- **emoncms** retries once after any transport failure that isn't a timeout. The firmware retried only when the failure was on a reused connection; Node's `fetch` doesn't say whether its connection was reused.
 - **Ids.** Room and radiator ids are not capped at 255. MCP series ids such as `room_300_temp_c` resolve.
 - **Time.** The OS keeps the clock. The NTP server setting is stored and shown but not used. The time zone saved on the Settings page applies at the next start, as on the firmware.
 - **Home Assistant device id** is derived from the host name (`heating_monitor_<hash>`) instead of the Ethernet MAC. Set `HEATING_DEVICE_ID` to keep the ESP32's id, so Home Assistant sees the same device.

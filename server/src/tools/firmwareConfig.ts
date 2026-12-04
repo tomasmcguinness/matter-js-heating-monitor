@@ -11,6 +11,7 @@ import type {
   EmoncmsSettings,
   HomeConfig,
   MqttSettings,
+  MyHeatPumpSettings,
   NodesData,
   RadiatorsData,
   RoomsData,
@@ -19,6 +20,7 @@ import type {
   TimeSettings,
 } from '../storage/index.js'
 import type { NvsEntry, NvsValue } from './nvs.js'
+import { ROOM_MAX_UFH_SHARES, UFH_MAX_LOOPS, addUfhPoint, isUfhManifold } from '../domain/ufh.js'
 
 export interface FirmwareConfig {
   nodes?: NodesData
@@ -28,6 +30,7 @@ export interface FirmwareConfig {
   mqtt?: MqttSettings
   emoncms?: Partial<EmoncmsSettings>
   time?: Partial<TimeSettings>
+  myheatpump?: Partial<MyHeatPumpSettings>
 }
 
 /** First node id the firmware hands out (node_manager.cpp). */
@@ -190,7 +193,54 @@ export function decodeHome(blob: Buffer): HomeConfig {
   const none = { nodeId: 0, endpointId: 0 }
   const heatPump = r.remaining >= 10 ? ref() : none
   const commodityPrice = r.remaining >= 10 ? ref() : none
-  return { outdoorTemperatureSensor, electricalMeter, heatMeter, heatPump, commodityPrice, loggingIntervalSeconds }
+  const outdoorHumiditySensor = r.remaining >= 10 ? ref() : none
+  return { outdoorTemperatureSensor, electricalMeter, heatMeter, heatPump, commodityPrice, outdoorHumiditySensor, loggingIntervalSeconds }
+}
+
+/**
+ * room_manager.cpp load_ufh_shares_from_nvs: rooms/room_ufh is u8 version (1),
+ * u8 count, then {u8 room_id, u8 emitter_id, u8 pct} each. A share for a room
+ * that no longer exists, or of 0%, is dropped.
+ */
+export function applyRoomUfh(rooms: RoomsData, blob: Buffer): void {
+  if (blob.length < 2 || blob[0] !== 1 || blob.length < 2 + blob[1] * 3) return
+  for (let i = 0, at = 2; i < blob[1]; i++, at += 3) {
+    const room = rooms.rooms.find(r => r.roomId === blob[at])
+    if (!room || blob[at + 2] === 0 || (room.ufhShares?.length ?? 0) >= ROOM_MAX_UFH_SHARES) continue
+    ;(room.ufhShares ??= []).push({ emitterId: blob[at + 1], pct: blob[at + 2] })
+  }
+}
+
+/**
+ * radiator_manager.cpp load_ufh_loops_from_nvs: radiators/ufh_loops is u8
+ * version, u8 manifold count, then per manifold u8 id, u8 loops, (version 2:
+ * u8 points,) and per point u16 ref flow l/h, u32 time, loops x u16 0.1 l/min.
+ * Version 1 had one point per manifold.
+ */
+export function applyUfhLoops(radiators: RadiatorsData, blob: Buffer): void {
+  if (blob.length < 2) return
+  const version = blob[0]
+  if (version !== 1 && version !== 2) return
+  let at = 2
+  for (let i = 0; i < blob[1]; i++) {
+    const header = version === 1 ? 2 : 3
+    if (at + header > blob.length) break
+    const id = blob[at]
+    const loops = blob[at + 1]
+    const points = version === 1 ? 1 : blob[at + 2]
+    const pointSize = 2 + 4 + loops * 2
+    at += header
+    if (at + pointSize * points > blob.length) break
+    const r = radiators.radiators.find(x => x.radiatorId === id)
+    const usable = r !== undefined && isUfhManifold(r) && loops > 0 && loops <= UFH_MAX_LOOPS
+    for (let p = 0; p < points; p++, at += pointSize) {
+      if (!usable) continue
+      const ref = blob.readUInt16LE(at)
+      const ts = blob.readUInt32LE(at + 2)
+      const flows = Array.from({ length: loops }, (_, k) => blob.readUInt16LE(at + 6 + k * 2))
+      if (ref > 0) addUfhPoint(r, flows, ref, ts)
+    }
+  }
 }
 
 /** Everything the firmware kept in NVS that this server keeps in its config store. */
@@ -216,8 +266,12 @@ export function readFirmwareConfig(entries: NvsEntry[]): FirmwareConfig {
   else if (nodeCurrent !== undefined) out.nodes = { nextNodeId: nodeCurrent + 1, nodes: [] }
   const rooms = blob('rooms', 'room_list')
   if (rooms) out.rooms = decodeRooms(rooms, numOf('rooms', 'current_id'))
+  const roomUfh = blob('rooms', 'room_ufh')
+  if (out.rooms && roomUfh) applyRoomUfh(out.rooms, roomUfh)
   const radiators = blob('radiators', 'radiator_list')
   if (radiators) out.radiators = decodeRadiators(radiators, numOf('radiators', 'current_id'))
+  const ufhLoops = blob('radiators', 'ufh_loops')
+  if (out.radiators && ufhLoops) applyUfhLoops(out.radiators, ufhLoops)
   const home = blob('home_manager', 'home')
   if (home) out.home = decodeHome(home)
 
@@ -237,5 +291,16 @@ export function readFirmwareConfig(entries: NvsEntry[]): FirmwareConfig {
   const zone = strOf('time', 'zone')
   const ntp = strOf('time', 'ntp')
   if (zone !== undefined || ntp !== undefined) out.time = { ...(zone ? { zone } : {}), ...(ntp ? { ntp_server: ntp } : {}) }
+
+  const mhp: Partial<MyHeatPumpSettings> = {}
+  const mhpEnabled = numOf('myheatpump', 'enabled')
+  if (mhpEnabled !== undefined) mhp.enabled = mhpEnabled !== 0
+  for (const k of ['base_url', 'api_key'] as const) {
+    const v = strOf('myheatpump', k)
+    if (v !== undefined) mhp[k] = v
+  }
+  const mhpInterval = numOf('myheatpump', 'interval_s')
+  if (mhpInterval !== undefined) mhp.interval_s = mhpInterval
+  if (Object.keys(mhp).length) out.myheatpump = mhp
   return out
 }

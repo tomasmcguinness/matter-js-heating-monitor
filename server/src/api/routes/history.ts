@@ -56,6 +56,13 @@ export function registerHistoryRoutes(app: FastifyInstance, monitor: Monitor): v
 
   app.get('/api/history/totals', async () => monitor.totals.json())
 
+  app.get('/api/history/comfort', async req => monitor.comfort.json(q(req).days))
+
+  app.get('/api/history/balance', async (req, reply) => {
+    const body = await monitor.balance.json(q(req).date)
+    return body ?? reply.code(400).send({ error: 'bad date' })
+  })
+
   app.get('/api/history/subscriptions', async (req, reply) => {
     const raw = q(req).date
     if (raw !== undefined && !isValidDate(raw)) return reply.code(400).send({ error: 'bad date' })

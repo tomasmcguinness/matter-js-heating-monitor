@@ -15,6 +15,7 @@ import {
   KIND_ROOM,
   fieldCount,
   type CacheStore,
+  type DefrostTotals,
   type EnergyPair,
   type HistoryStore,
   type SeriesDay,
@@ -66,11 +67,19 @@ export function homeRow(h: HomeLive): (number | null)[] {
   if (h.heatingRunning !== null) r[H.heatingRunning] = h.heatingRunning ? 1 : 0
   if (h.electricalVoltage !== null) r[H.elecVoltageDv] = clampU16(h.electricalVoltage / 100)
   if (h.electricalCurrent !== null) r[H.elecCurrentCa] = clampU16(h.electricalCurrent / 10)
+  if (h.outdoorHumidity !== null) r[H.outdoorHumidityC100] = clampI16(h.outdoorHumidity)
+  // Null with no defrost endpoint, so a day without the flag reads as unknown, not "no defrosts".
+  if (h.defrosting !== null) r[H.defrosting] = h.defrosting ? 1 : 0
   return r
 }
 
-/** rec_room_t: raw measurement only; derived figures are replayed at read time. */
-export const roomRow = (temp: number | null): (number | null)[] => [temp === null ? null : clampI16(temp), null, null, null]
+/** rec_room_t: the measurement and the target it was set to; derived figures are replayed at read time. */
+export const roomRow = (temp: number | null, target: number | null = null): (number | null)[] => [
+  temp === null ? null : clampI16(temp),
+  null,
+  target === null ? null : clampI16(target),
+  null,
+]
 
 export const radiatorRow = (flow: number | null, ret: number | null): (number | null)[] => [
   flow === null ? null : clampI16(flow),
@@ -81,8 +90,8 @@ export const radiatorRow = (flow: number | null, ret: number | null): (number | 
 
 export interface Sources {
   home(): HomeLive
-  /** [roomId, temperature] for every room; null when it has no sensor or no reading. */
-  rooms(): [number, number | null][]
+  /** [roomId, temperature, target] for every room; temperature null when it has no sensor or no reading. */
+  rooms(): [number, number | null, number | null][]
   /** [radiatorId, flow, return] for every radiator. */
   radiators(): [number, number | null, number | null][]
 }
@@ -106,6 +115,8 @@ export class HistoryLogger {
   #flushing: Promise<void> = Promise.resolve()
   /** Run after each flush (subscription log, totals backfill). */
   afterFlush: (() => Promise<void>)[] = []
+  /** Run on each tick that records, with the tick's time and length (the heat balance). */
+  onSample: ((now: number, seconds: number) => void)[] = []
 
   constructor(
     private store: HistoryStore,
@@ -165,8 +176,9 @@ export class HistoryLogger {
     }
     const push = (kind: SeriesKind, id: number, row: (number | null)[]) => this.#pending.push({ kind, id, baseTs, ts: now, row })
     push(KIND_HOME, 0, homeRow(this.sources.home()))
-    for (const [id, t] of this.sources.rooms()) push(KIND_ROOM, id, roomRow(t))
+    for (const [id, t, target] of this.sources.rooms()) push(KIND_ROOM, id, roomRow(t, target))
     for (const [id, f, r] of this.sources.radiators()) push(KIND_RADIATOR, id, radiatorRow(f, r))
+    for (const fn of this.onSample) fn(now, this.#interval)
   }
 
   /** Write what has been sampled; each (series, day) is one append. */
@@ -232,6 +244,54 @@ export function totalsAdd(t: Totals, row: (number | null)[], interval: number): 
   }
 }
 
+export const emptyDefrost = (): DefrostTotals => ({
+  knownSlots: 0,
+  defrostSlots: 0,
+  seconds: 0,
+  events: 0,
+  inDefrost: false,
+  heatWs: 0,
+  elecWs: 0,
+})
+
+/**
+ * history_defrost_add: a slot with the flag null is unknown and leaves the
+ * defrost state as it was, so an unrecorded slot inside a defrost does not
+ * split it in two.
+ */
+export function defrostAdd(d: DefrostTotals, row: (number | null)[], interval: number): void {
+  const flag = row[H.defrosting]
+  if (flag === null || flag === undefined) return
+  d.knownSlots++
+  if (flag !== 1) {
+    d.inDefrost = false
+    return
+  }
+  if (!d.inDefrost) d.events++
+  d.inDefrost = true
+  d.defrostSlots++
+  d.seconds += interval
+  const heat = row[H.heatPowerW]
+  const elec = row[H.elecPowerW]
+  if (heat !== null && heat !== undefined) d.heatWs += heat * interval
+  if (elec !== null && elec !== undefined) d.elecWs += elec * interval
+}
+
+export function defrostAccumulate(into: DefrostTotals, from: DefrostTotals): void {
+  into.knownSlots += from.knownSlots
+  into.defrostSlots += from.defrostSlots
+  into.seconds += from.seconds
+  into.events += from.events
+  into.heatWs += from.heatWs
+  into.elecWs += from.elecWs
+}
+
+/** The defrost object of /api/history and the totals: null while no slot recorded the flag. */
+export function defrostJson(d: DefrostTotals): { heatWh: number; electricalWh: number; minutes: number; count: number } | null {
+  if (d.knownSlots === 0) return null
+  return { heatWh: round(d.heatWs / 3600, 1), electricalWh: round(d.elecWs / 3600, 1), minutes: round(d.seconds / 60, 1), count: d.events }
+}
+
 export function totalsAccumulate(into: Totals, from: Totals): void {
   for (const k of ['overall', 'heating', 'hotWater'] as const) {
     into[k].heatWs += from[k].heatWs
@@ -239,9 +299,12 @@ export function totalsAccumulate(into: Totals, from: Totals): void {
   }
 }
 
-export function scanDay(day: SeriesDay): Totals {
-  const t = emptyTotals()
-  for (const row of day.rows) totalsAdd(t, row, day.interval)
+export function scanDay(day: SeriesDay): Totals & { defrost: DefrostTotals } {
+  const t = { ...emptyTotals(), defrost: emptyDefrost() }
+  for (const row of day.rows) {
+    totalsAdd(t, row, day.interval)
+    defrostAdd(t.defrost, row, day.interval)
+  }
   return t
 }
 
@@ -254,7 +317,8 @@ export function energyJson(p: EnergyPair): { heatWh: number; electricalWh: numbe
   return { heatWh: round(heatWh, 1), electricalWh: round(elecWh, 1), cop: elecWh > 0 ? round(heatWh / elecWh, 2) : null }
 }
 
-const TOTALS_VERSION = 1
+/** 2: days carry the defrost figures (firmware TASK-41), so a version 1 cache is rebuilt. */
+const TOTALS_VERSION = 2
 
 /**
  * Energy totals of every completed day, cached so GET /api/history/totals does
@@ -290,18 +354,27 @@ export class HistoryTotals {
 
   async json(): Promise<Record<string, unknown>> {
     const sum = emptyTotals()
+    const defrost = emptyDefrost()
+    let defrostDays = 0
+    const addDay = (t: Totals & { defrost?: DefrostTotals }) => {
+      totalsAccumulate(sum, t)
+      if (t.defrost && t.defrost.knownSlots > 0) {
+        defrostAccumulate(defrost, t.defrost)
+        defrostDays++
+      }
+    }
     const c = await this.cache.getTotals()
     const now = clockIsSet() ? today() : ''
     const dates = Object.keys(c?.version === TOTALS_VERSION ? c.days : {})
       .filter(d => d !== now)
       .sort()
-    for (const d of dates) totalsAccumulate(sum, c!.days[d])
+    for (const d of dates) addDay(c!.days[d])
     let days = dates.length
     let from = dates[0] ?? ''
     if (now) {
       const day = await this.history.readDay(KIND_HOME, 0, now)
       if (day) {
-        totalsAccumulate(sum, scanDay(day))
+        addDay(scanDay(day))
         if (days === 0) from = now
         days++
       }
@@ -315,6 +388,8 @@ export class HistoryTotals {
       overall: energyJson(sum.overall),
       heating: energyJson(sum.heating),
       hotWater: energyJson(sum.hotWater),
+      // Over the days that recorded the flag; null when none did.
+      defrost: defrostDays ? { days: defrostDays, ...defrostJson(defrost)! } : null,
     }
   }
 }
@@ -343,6 +418,7 @@ export function dayJson(day: SeriesDay | null, points: number): Record<string, u
   const out: (number | null)[][] = []
   const energy = new Array(fields).fill(0)
   const totals = emptyTotals()
+  const defrost = emptyDefrost()
   for (let base = 0; base < slots; base += stride) {
     const sum = new Array(fields).fill(0)
     const n = new Array(fields).fill(0)
@@ -355,7 +431,10 @@ export function dayJson(day: SeriesDay | null, points: number): Record<string, u
         n[f]++
         energy[f] += v * day.interval
       }
-      if (day.kind === KIND_HOME) totalsAdd(totals, row, day.interval)
+      if (day.kind === KIND_HOME) {
+        totalsAdd(totals, row, day.interval)
+        defrostAdd(defrost, row, day.interval)
+      }
     }
     out.push([day.baseTs + base * day.interval, ...sum.map((v, f) => (n[f] ? Math.trunc(v / n[f]) : null))])
   }
@@ -375,6 +454,7 @@ export function dayJson(day: SeriesDay | null, points: number): Record<string, u
     body.energyWh = { heat: round(heatWh, 1), electrical: round(elecWh, 1) }
     body.cop = elecWh > 0 ? round(heatWh / elecWh, 2) : null
     body.modes = { heating: energyJson(totals.heating), hotWater: energyJson(totals.hotWater) }
+    body.defrost = defrostJson(defrost)
   }
   return body
 }

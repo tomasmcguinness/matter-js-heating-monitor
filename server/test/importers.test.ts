@@ -7,7 +7,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { KIND_HOME, KIND_RADIATOR, KIND_ROOM } from '../src/storage/index.js'
 import { readFirmwareConfig } from '../src/tools/firmwareConfig.js'
-import { HISTORY_MAGIC, SUBLOG_MAGIC, importDirs, parseHistoryFile, parseSublogFile } from '../src/tools/importSd.js'
+import { BALANCE_MAGIC, HISTORY_MAGIC, SUBLOG_MAGIC, importDirs, parseHistoryFile, parseSublogFile } from '../src/tools/importSd.js'
 import type { NvsEntry } from '../src/tools/nvs.js'
 import { at, tmpDir, tmpStorage } from './helpers.js'
 
@@ -96,6 +96,7 @@ describe('NVS configuration', () => {
       heatMeter: { nodeId: 10004, endpointId: 1 },
       heatPump: { nodeId: 10005, endpointId: 7 },
       commodityPrice: { nodeId: 0, endpointId: 0 },
+      outdoorHumiditySensor: { nodeId: 0, endpointId: 0 },
       loggingIntervalSeconds: 10,
     })
     expect(fw.mqtt).toEqual({ url: 'mqtt://broker', username: 'u', password: 'p' })
@@ -128,12 +129,12 @@ describe('SD card import', () => {
     expect(parseHistoryFile(dayFile(KIND_ROOM, at(DATE), [[1, 2, 3]]))).toBeNull()
   })
 
-  it('reads version 3 home files, keeping the version 2 fields', () => {
+  it('reads version 3 home files with the defrost flag', () => {
     // Version 3 appends defrosting and five spares to the 14 version 2 fields.
     const rec = [3500, 700, 3500, 3000, 1000, -32768, 2000, 500, 0, 2300, 0xffff, 1, 6500, -32768, 1, 0, 0, 0, 0, 0]
     const day = parseHistoryFile(dayFile(KIND_HOME, at(DATE), [rec, rec], 0x0610, 3), KIND_HOME)!
     expect(day.rows).toHaveLength(2)
-    expect(day.rows[1]).toEqual([3500, 700, 3500, 3000, 1000, null, 2000, 500, 0, 2300, null, 1, 6500, null])
+    expect(day.rows[1]).toEqual([3500, 700, 3500, 3000, 1000, null, 2000, 500, 0, 2300, null, 1, 6500, null, 1, 0, 0, 0, 0, 0])
     // Version 3 is only the home record's; a version 3 room file is not this format.
     expect(parseHistoryFile(dayFile(KIND_ROOM, at(DATE), [[1, 2, 3, 4]], 0, 3))).toBeNull()
   })
@@ -158,14 +159,23 @@ describe('SD card import', () => {
     await writeFile(path.join(card, 'rad-2', DATE), dayFile(KIND_RADIATOR, at(DATE), [[4000, 3500, 0, 0]]))
     await writeFile(path.join(card, 'subs', DATE), new Packer().u32(SUBLOG_MAGIC).u16(1).u16(24).u64(0).u32(at(DATE)).u32(0).u8(2).u32(0).u16(0).u8(0).buf)
     await writeFile(path.join(card, 'home-2026-01-16'), Buffer.from('not a day file'))
+    await mkdir(path.join(card, 'balance'))
+    await writeFile(
+      path.join(card, 'balance', DATE),
+      new Packer().u32(BALANCE_MAGIC).u8(2).u8(32).u16(600).u32(at(DATE)).u16(590).u16(10).u32(1000).u32(700).u32(250).u32(0).u32(0).u32(0).buf,
+    )
 
     const { storage } = await tmpStorage()
-    expect(await importDirs(storage, [card])).toEqual({ days: 3, sublog: 1, kept: 0, bad: 1 })
+    expect(await importDirs(storage, [card])).toEqual({ days: 3, sublog: 1, balance: 1, kept: 0, bad: 1 })
+    expect(await storage.balance.readDay(DATE)).toEqual({
+      bucketSeconds: 600,
+      buckets: [{ start: at(DATE), countedSeconds: 590, unknownSeconds: 10, heatMeterWh: 1000, radiatorsWh: 700, ufhWh: 250 }],
+    })
     expect((await storage.history.readDay(KIND_ROOM, 3, DATE))!.rows[0][0]).toBe(2050)
     expect((await storage.history.readDay(KIND_RADIATOR, 2, DATE))!.rows[0]).toEqual([4000, 3500, 0, 0])
     expect(await storage.subscriptions.read(DATE)).toHaveLength(1)
 
-    expect(await importDirs(storage, [card])).toEqual({ days: 0, sublog: 0, kept: 4, bad: 1 })
-    expect(await importDirs(storage, [card], { overwrite: true })).toEqual({ days: 3, sublog: 0, kept: 1, bad: 1 })
+    expect(await importDirs(storage, [card])).toEqual({ days: 0, sublog: 0, balance: 0, kept: 5, bad: 1 })
+    expect(await importDirs(storage, [card], { overwrite: true })).toEqual({ days: 3, sublog: 0, balance: 1, kept: 1, bad: 1 })
   })
 })

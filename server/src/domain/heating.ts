@@ -7,9 +7,7 @@
 // attribute changes onto the on* methods), in the units the clusters use.
 //
 // Deliberate differences from the firmware:
-// - A temperature report updates every radiator whose flow or return sensor is
-//   that node *and endpoint*. The firmware matched the first radiator on node
-//   alone, so two radiators sharing a multi-probe sensor node could swap readings.
+// (The firmware now matches a radiator's probes on node and endpoint too.)
 
 import {
   averageInternal,
@@ -18,7 +16,8 @@ import {
   radiatorOutput,
   roomHeatLoss,
 } from './calculations.js'
-import { HeatPumpReadings, is, type CommodityPriceReadings, type HomeState } from './home.js'
+import { HEAT_PUMP_DEFROST_LABEL, HeatPumpReadings, homeIsDefrosting, is, type CommodityPriceReadings, type HomeState } from './home.js'
+import { isUfhManifold, ufhManifoldOutput } from './ufh.js'
 import {
   DEVICE_TYPE_HEAT_PUMP,
   DEVICE_TYPE_TEMPERATURE_SENSOR,
@@ -27,7 +26,7 @@ import {
   type NodeRegistry,
 } from './nodes.js'
 import type { RadiatorRegistry, RoomRegistry } from './rooms.js'
-import type { StoredRadiator, StoredRoom } from '../storage/index.js'
+import type { StoredEndpoint, StoredNode, StoredRadiator, StoredRoom } from '../storage/index.js'
 import { clockIsSet, nowUnix } from '../util/time.js'
 
 /** Readings outside -50..100 degC (0.01 degC) are no reading: a disconnected probe reads about -80. */
@@ -36,6 +35,18 @@ export const MAX_PLAUSIBLE_TEMPERATURE = 10000
 
 /** A report burst shares one home push, made after the last of it. */
 export const HOME_BROADCAST_DEBOUNCE_MS = 250
+
+/**
+ * The rooms sharing a UFH manifold are recalculated (and their MQTT state
+ * published) at most this often from heat meter flow reports; in between only
+ * the figures are brought up to date (UFH_ROOM_UPDATE_US).
+ */
+export const UFH_ROOM_UPDATE_MS = 30_000
+
+/** find_defrost_endpoint: the heat pump node's endpoint named "Defrost", any case. */
+export function findDefrostEndpoint(node: StoredNode | undefined): StoredEndpoint | undefined {
+  return node?.endpoints.find(e => e.name !== null && e.name.toLowerCase() === HEAT_PUMP_DEFROST_LABEL.toLowerCase())
+}
 
 export type ElectricalAttr = 'voltage' | 'activeCurrent' | 'activePower'
 export type HeatMeterAttr = 'flow' | 'flowTemperature' | 'returnTemperature' | 'power'
@@ -46,6 +57,8 @@ export interface HeatingSinks {
   publishRadiator(radiator: StoredRadiator, payload: Record<string, unknown>): void
   publishRoom(room: StoredRoom, payload: Record<string, unknown>): void
   publishHome(payload: Record<string, unknown>): void
+  /** Publish the retained MQTT config topic if it has been marked pending (config_topic_publish_pending). */
+  publishConfigPending(): void
 }
 
 const nullSinks: HeatingSinks = {
@@ -53,6 +66,7 @@ const nullSinks: HeatingSinks = {
   publishRadiator: () => {},
   publishRoom: () => {},
   publishHome: () => {},
+  publishConfigPending: () => {},
 }
 
 const orNull = (present: boolean, v: number) => (present ? v : null)
@@ -62,6 +76,7 @@ export class Heating {
   /** History logger intervals for the home JSON (configured, active). */
   intervals: () => { configured: number; active: number } = () => ({ configured: 5, active: 5 })
   #homeTimer: NodeJS.Timeout | undefined
+  #ufhRoomsAt = 0
 
   constructor(
     readonly nodes: NodeRegistry,
@@ -83,37 +98,122 @@ export class Heating {
     return this.home.live.heatingRunning === true
   }
 
-  updateRadiatorOutputs(radiator: StoredRadiator): void {
-    const live = this.radiators.live(radiator.radiatorId)
-    const room = this.rooms.roomOf(radiator.radiatorId)
-    const r = radiatorOutput({
-      flowTemp: live.flowTemp,
-      returnTemp: live.returnTemp,
-      roomTemp: room ? this.rooms.live(room.roomId).currentTemperature : undefined,
-      ratedOutputDt50: radiator.output,
-      heating: this.heating,
-    })
-    live.meanWaterTemperature = r.meanWaterTemperature
-    live.heatOutput = r.heatOutput
+  /** Whether the heat pump is defrosting: its flag, or the heat meter reading negative. */
+  get defrosting(): boolean {
+    return homeIsDefrosting(this.home.live)
+  }
 
+  private publishRadiatorState(radiator: StoredRadiator): void {
+    const live = this.radiators.live(radiator.radiatorId)
     this.sinks.publishRadiator(radiator, {
       flow_temperature: live.flowTemp === null ? null : live.flowTemp / 100,
       return_temperature: live.returnTemp === null ? null : live.returnTemp / 100,
       mean_water_temperature: live.meanWaterTemperature === null ? null : live.meanWaterTemperature / 100,
       output: live.heatOutput,
     })
+  }
+
+  updateRadiatorOutputs(radiator: StoredRadiator): void {
+    const live = this.radiators.live(radiator.radiatorId)
+
+    // A UFH manifold's output is its calibrated flow times the drop across its
+    // probes, worked out by updateUfhOutputs() with the rooms' shares and the
+    // home's totals. Its probes still give it a mean water temperature. The rooms
+    // sharing it are recalculated by the caller (updateUfhRooms).
+    if (isUfhManifold(radiator)) {
+      live.meanWaterTemperature = live.flowTemp !== null && live.returnTemp !== null ? Math.trunc((live.flowTemp + live.returnTemp) / 2) : null
+      this.updateUfhOutputs()
+      this.publishRadiatorState(radiator)
+      this.updateHome()
+      return
+    }
+
+    const room = this.rooms.roomOf(radiator.radiatorId)
+    const r = radiatorOutput({
+      flowTemp: live.flowTemp,
+      returnTemp: live.returnTemp,
+      roomTemp: room ? this.rooms.live(room.roomId).currentTemperature : undefined,
+      ratedOutputDt50: radiator.output,
+      // Nor during a defrost: the heat pump draws heat back out of the water,
+      // even though the heating run's flag stays on.
+      heating: this.heating && !this.defrosting,
+    })
+    live.meanWaterTemperature = r.meanWaterTemperature
+    live.heatOutput = r.heatOutput
+
+    this.publishRadiatorState(radiator)
 
     if (room) this.updateRoomHeatLoss(room)
     this.updateHome()
   }
 
+  /**
+   * update_ufh_outputs: every manifold's output, each room's UFH input from its
+   * shares, and the home's UFH totals. Cheap, so it runs from every path that
+   * needs a current figure.
+   */
+  updateUfhOutputs(): void {
+    const h = this.home.live
+    const heatingKnown = h.heatingRunning !== null
+    const spaceHeating = h.heatingRunning === true && h.dhwRunning !== true && !this.defrosting
+    let count = 0
+    let allKnown = true
+    let total = 0
+    for (const r of this.radiators.all) {
+      if (!isUfhManifold(r)) continue
+      count++
+      const live = this.radiators.live(r.radiatorId)
+      const out = ufhManifoldOutput({
+        radiator: r,
+        flowTemp: live.flowTemp,
+        returnTemp: live.returnTemp,
+        heatMeterFlow: h.heatMeterFlow,
+        heatingKnown,
+        spaceHeating,
+      })
+      live.ufhFlowLph = out.flowLph
+      live.heatOutput = out.heatOutput
+      if (out.heatOutput === null) allKnown = false
+      else total += out.heatOutput
+    }
+
+    // Each room's input from its shares; absent if any manifold it shares has no output.
+    let assigned = 0
+    for (const room of this.rooms.all) {
+      const live = this.rooms.live(room.roomId)
+      const shares = room.ufhShares ?? []
+      let input: number | null = shares.length ? 0 : null
+      for (const share of shares) {
+        const manifold = this.radiators.find(share.emitterId)
+        if (!manifold || !isUfhManifold(manifold)) continue
+        const out = this.radiators.live(manifold.radiatorId).heatOutput
+        if (out === null) {
+          input = null
+          break
+        }
+        input! += Math.floor((out * share.pct) / 100)
+      }
+      live.ufhInput = input === null ? null : Math.min(input, 0xffff)
+      assigned += live.ufhInput ?? 0
+    }
+
+    h.ufhManifoldCount = count
+    const known = allKnown && count > 0
+    h.totalUfhOutput = known ? Math.min(total, 0xffff) : null
+    h.ufhUnassignedOutput = known ? (total > assigned ? total - assigned : 0) : null
+  }
+
   updateRoomHeatLoss(room: StoredRoom): void {
+    // Brings this room's UFH input up to date with the heat meter and the probes.
+    this.updateUfhOutputs()
+
     const live = this.rooms.live(room.roomId)
     live.currentTemperature = this.nodes.measuredValue(room.temperatureSensor.nodeId, room.temperatureSensor.endpointId)
 
     const outputs: number[] = []
     for (const id of room.radiatorIds) {
-      if (!this.radiators.find(id)) continue
+      const r = this.radiators.find(id)
+      if (!r || isUfhManifold(r)) continue
       const out = this.radiators.live(id).heatOutput
       if (out !== null) outputs.push(out)
     }
@@ -123,6 +223,7 @@ export class Heating {
       targetTemp: room.targetTemperature,
       predictedPerDegree: room.heatLossPerDegree,
       radiatorOutputs: outputs,
+      ufhInput: room.ufhShares?.length ? live.ufhInput : undefined,
     })
     const hl = live.heatLoss
     this.sinks.publishRoom(room, {
@@ -163,13 +264,27 @@ export class Heating {
     }
     h.averageInternalTemperature = averageInternal(indoor)
 
+    // Manifolds are counted under UFH.
     h.totalRadiatorOutput = 0
     h.radiatorCount = 0
     for (const r of this.radiators.all) {
+      if (isUfhManifold(r)) continue
       const out = this.radiators.live(r.radiatorId).heatOutput
       if (out !== null) h.totalRadiatorOutput += out
       h.radiatorCount++
     }
+    h.totalRadiatorOutput &= 0xffff
+
+    // Only radiators in a room can have an output, so those are the ones the total needs.
+    h.hasTotalRadiatorOutput = this.rooms.all.every(room =>
+      room.radiatorIds.every(id => {
+        const r = this.radiators.find(id)
+        return !r || isUfhManifold(r) || this.radiators.live(id).heatOutput !== null
+      }),
+    )
+
+    this.sinks.publishConfigPending()
+    this.updateUfhOutputs()
 
     h.cop = copX100(h.heatMeterPower, h.electricalPower)
 
@@ -187,6 +302,7 @@ export class Heating {
       electrical_current: div(h.electricalCurrent, 1000),
       dhw_running: h.dhwRunning,
       heating_running: h.heatingRunning,
+      defrosting: h.defrosting,
       total_predicted_heat_loss_per_degree: h.totalPredictedHeatLossPerDegree,
       total_measured_heat_loss_per_degree: h.totalMeasuredHeatLossPerDegree,
     })
@@ -201,8 +317,12 @@ export class Heating {
   updateHeatPumpRunning(): void {
     let heating: boolean | null = null
     let dhw: boolean | null = null
+    let defrosting: boolean | null = null
     const hp = this.home.config.heatPump
     const node = hp.nodeId !== 0 ? this.nodes.find(hp.nodeId) : undefined
+    // Defrost is a flag of its own, not a third mode.
+    const defrost = findDefrostEndpoint(node)
+    if (node && defrost) defrosting = this.heatPump.find(node.nodeId, defrost.endpointId)?.stateValue ?? null
     for (const ep of node?.endpoints ?? []) {
       const isWaterHeater = ep.deviceTypes.includes(DEVICE_TYPE_WATER_HEATER)
       if (!isWaterHeater && !ep.deviceTypes.includes(DEVICE_TYPE_THERMOSTAT)) continue
@@ -213,15 +333,43 @@ export class Heating {
       else heating = (heating ?? false) || running
     }
     const wasHeating = this.heating
+    const wasDhw = this.home.live.dhwRunning === true
+    const wasDefrosting = this.defrosting
     this.home.live.dhwRunning = dhw
     this.home.live.heatingRunning = heating
-    // Every radiator's output changes the moment heating starts or stops.
-    if ((heating === true) !== wasHeating) {
-      for (const r of this.radiators.all) {
-        this.updateRadiatorOutputs(r)
-        this.broadcastRadiator(r)
-      }
+    this.home.live.defrosting = defrosting
+    const nowDefrosting = this.defrosting
+    // Every radiator's output changes the moment heating or a defrost starts or stops.
+    if ((heating === true) !== wasHeating || nowDefrosting !== wasDefrosting) this.recalculateAllRadiatorOutputs()
+    // The manifolds are 0 W outside space heating, during hot water and during a defrost.
+    if ((heating === true) !== wasHeating || (dhw === true) !== wasDhw || nowDefrosting !== wasDefrosting) this.updateUfhRooms(true)
+  }
+
+  /** recalculate_all_radiator_outputs: for a change that zeroes or restores them all at once. */
+  recalculateAllRadiatorOutputs(): void {
+    for (const r of this.radiators.all) {
+      this.updateRadiatorOutputs(r)
+      this.broadcastRadiator(r)
     }
+  }
+
+  /**
+   * update_ufh_rooms: recalculate the rooms that take a share of a manifold,
+   * whose input moves with the heat meter's flow, and push every manifold. At
+   * most every UFH_ROOM_UPDATE_MS unless forced; in between only the figures.
+   */
+  updateUfhRooms(force: boolean): void {
+    const now = Date.now()
+    if (!force && this.#ufhRoomsAt !== 0 && now - this.#ufhRoomsAt < UFH_ROOM_UPDATE_MS) {
+      this.updateUfhOutputs()
+      return
+    }
+    this.#ufhRoomsAt = now
+    for (const room of this.rooms.all) {
+      if (room.ufhShares?.length || this.rooms.live(room.roomId).ufhInput !== null) this.updateRoomHeatLoss(room)
+    }
+    this.updateHome()
+    for (const r of this.radiators.all) if (isUfhManifold(r)) this.broadcastRadiator(r)
   }
 
   // ---- pushes --------------------------------------------------------------------
@@ -290,6 +438,8 @@ export class Heating {
       // After the recalculation, or the push would carry the previous output.
       msg.currentOutput = live.heatOutput
       this.sinks.broadcast(msg)
+      // A manifold's probes gate its output, which every room's share depends on.
+      if (isUfhManifold(r)) this.updateUfhRooms(true)
       matched = true
     }
     if (matched) this.scheduleHomeBroadcast()
@@ -325,10 +475,33 @@ export class Heating {
   onHeatMeter(nodeId: number, endpointId: number, attr: HeatMeterAttr, value: number | null): void {
     if (!is(this.home.config.heatMeter, nodeId, endpointId)) return
     const h = this.home.live
-    if (attr === 'flow') h.heatMeterFlow = value === null ? null : value & 0xffff
-    else if (attr === 'flowTemperature') h.heatMeterFlowTemperature = value
+    if (attr === 'flow') {
+      h.heatMeterFlow = value === null ? null : value & 0xffff
+      // The manifolds' flow is scaled from this one.
+      this.updateUfhRooms(false)
+    } else if (attr === 'flowTemperature') h.heatMeterFlowTemperature = value
     else if (attr === 'returnTemperature') h.heatMeterReturnTemperature = value
-    else h.heatMeterPower = value
+    else {
+      // The meter going negative is how a defrost shows from the meter. Only on the change.
+      const was = this.defrosting
+      h.heatMeterPower = value
+      if (this.defrosting !== was) {
+        this.recalculateAllRadiatorOutputs()
+        this.updateUfhRooms(true)
+      }
+    }
+    this.scheduleHomeBroadcast()
+  }
+
+  /**
+   * RelativeHumidityMeasurement.MeasuredValue. Only the picked outdoor humidity
+   * endpoint means anything; it is kept on the home, not the endpoint, since a
+   * bridge can put humidity on the same endpoint as a temperature.
+   */
+  onHumidity(nodeId: number, endpointId: number, raw: number | null): void {
+    if (!is(this.home.config.outdoorHumiditySensor, nodeId, endpointId)) return
+    // 0.01 %, so 0 to 10000 by the spec. Anything else, or null, is no reading.
+    this.home.live.outdoorHumidity = raw !== null && raw >= 0 && raw <= 10000 ? raw : null
     this.scheduleHomeBroadcast()
   }
 
@@ -375,6 +548,7 @@ export class Heating {
     live.pending = !subscribed && pending
     if (!subscribed) {
       this.forgetOutdoorTemperature(nodeId)
+      this.forgetOutdoorHumidity(nodeId)
       this.forgetHeatPump(nodeId)
       this.prices.forgetNode(nodeId)
       this.forgetReadings(nodeId)
@@ -388,6 +562,12 @@ export class Heating {
       this.home.live.outdoorTemperature = null
       this.updateHome()
     }
+  }
+
+  /** Nothing is derived from humidity; history and the UI just stop showing the last value. */
+  private forgetOutdoorHumidity(nodeId: number): void {
+    if (nodeId === 0 || nodeId !== this.home.config.outdoorHumiditySensor.nodeId || this.nodes.isSubscribed(nodeId)) return
+    this.home.live.outdoorHumidity = null
   }
 
   private forgetHeatPump(nodeId: number): void {
@@ -451,6 +631,10 @@ export class Heating {
       outdoorTemperatureSensorNodeId: c.outdoorTemperatureSensor.nodeId,
       outdoorTemperatureSensorEndpointId: c.outdoorTemperatureSensor.endpointId,
       outdoorTemperatureSensorSubscription: sub(c.outdoorTemperatureSensor.nodeId),
+      outdoorHumidity: h.outdoorHumidity,
+      outdoorHumiditySensorNodeId: c.outdoorHumiditySensor.nodeId,
+      outdoorHumiditySensorEndpointId: c.outdoorHumiditySensor.endpointId,
+      outdoorHumiditySensorSubscription: sub(c.outdoorHumiditySensor.nodeId),
       electricalMeterNodeId: c.electricalMeter.nodeId,
       electricalMeterEndpointId: c.electricalMeter.endpointId,
       electricalMeterSubscription: sub(c.electricalMeter.nodeId),
@@ -478,12 +662,19 @@ export class Heating {
       averageInternalTemperature: h.averageInternalTemperature,
       heatingRunning: h.heatingRunning,
       dhwRunning: h.dhwRunning,
+      defrosting: h.defrosting,
+      // The firmware counts home days on the card still in the old record
+      // layout. JSON days are read at any width, so none ever need converting.
+      historyNeedsConversion: 0,
       totalPredictedHeatLoss: h.totalPredictedHeatLossPerDegree,
       totalMeasuredHeatLoss: h.totalMeasuredHeatLossPerDegree,
       predictedHeatLossAtCurrentTemperature: h.totalPredictedHeatLossAtCurrentTemperature,
       measuredHeatLossAtCurrentTemperature: h.totalMeasuredHeatLossAtCurrentTemperature,
       radiatorCount: h.radiatorCount,
       totalRadiatorOutput: h.totalRadiatorOutput,
+      ufhManifoldCount: h.ufhManifoldCount,
+      totalUfhOutput: h.totalUfhOutput,
+      ufhUnassignedOutput: h.ufhUnassignedOutput,
     }
   }
 
@@ -499,6 +690,8 @@ export class Heating {
     const node = hp.nodeId !== 0 ? this.nodes.find(hp.nodeId) : undefined
     if (!node) return null
     const self = this.heatPump.find(node.nodeId, hp.endpointId)
+    // Only for a heat pump with a defrost endpoint, so one that cannot report it has no Defrost card.
+    const defrost = findDefrostEndpoint(node) ? { defrosting: this.home.live.defrosting } : {}
     const temperatures: Record<string, unknown>[] = []
     const zones: Record<string, unknown>[] = []
     for (const ep of node.endpoints) {
@@ -529,6 +722,6 @@ export class Heating {
         zones.push(zone)
       }
     }
-    return { power: self?.activePower ?? null, temperatures, zones }
+    return { power: self?.activePower ?? null, ...defrost, temperatures, zones }
   }
 }

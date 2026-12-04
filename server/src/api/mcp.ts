@@ -10,6 +10,7 @@
 // Tool results are one text item holding JSON written with the firmware's
 // number formatting (fixed decimals), so the two read the same.
 
+import { isUfhManifold } from '../domain/ufh.js'
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { Monitor } from '../monitor.js'
 import { VERSION } from '../monitor.js'
@@ -36,7 +37,7 @@ const LOCAL_ZONE_PLACEHOLDER = '{{LOCAL_ZONE}}'
 
 const INSTRUCTIONS =
   "Read-only access to a home heat pump monitor's recorded history: heat and electrical power, flow, return, " +
-  'outdoor and indoor temperatures, flow rate and operating mode, sampled every few seconds, plus each ' +
+  'outdoor and indoor temperatures, outdoor humidity, flow rate and operating mode, sampled every few seconds, plus each ' +
   "room's temperature and each radiator's flow and return. Use summarise_cycles for cycling and COP questions " +
   'and compare_periods for before/after comparisons; get_series is for plotting or inspecting a stretch ' +
   'directly; list_rooms names the rooms and radiators.'
@@ -197,6 +198,23 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
         `"series":["radiator_${id}_flow_temp_c","radiator_${id}_return_temp_c"]${await recordedDays(KIND_RADIATOR, id)}}`
       )
     }
+    // A manifold's probes are recorded like a radiator's.
+    const manifoldJson = async (r: (typeof radiators)[number]) => {
+      const loops = r.ufhLoopCount ?? 0
+      const points = (r.ufhPoints ?? []).map(
+        p =>
+          `{"heat_meter_flow_lph":${p.refFlowLph},"loop_flows_l_per_min":[` +
+          p.loopFlowDlpm
+            .slice(0, loops)
+            .map(d => `${Math.floor(d / 10)}.${d % 10}`)
+            .join(',') +
+          ']}',
+      )
+      return (
+        `{"id":${r.radiatorId},"name":${str(r.name)},"calibration_points":[${points.join(',')}]` +
+        `,"series":["radiator_${r.radiatorId}_flow_temp_c","radiator_${r.radiatorId}_return_temp_c"]${await recordedDays(KIND_RADIATOR, r.radiatorId)}}`
+      )
+    }
     const rooms: string[] = []
     for (const room of monitor.rooms.all) {
       const rads: string[] = []
@@ -208,13 +226,24 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
       rooms.push(
         `{"id":${room.roomId},"name":${str(room.name)},"target_temp_c":${(room.targetTemperature / 100).toFixed(2)},` +
           `"predicted_heat_loss_w_per_c":${room.heatLossPerDegree},"series":["room_${room.roomId}_temp_c"]` +
-          `${await recordedDays(KIND_ROOM, room.roomId)},"radiators":[${rads.join(',')}]}`,
+          `${await recordedDays(KIND_ROOM, room.roomId)},"radiators":[${rads.join(',')}],"ufh_shares":[` +
+          (room.ufhShares ?? []).map(s => `{"manifold_id":${s.emitterId},"pct":${s.pct}}`).join(',') +
+          ']}',
       )
+    }
+    // In no room's radiator list, so listed on their own, never as unassigned radiators.
+    const manifolds: string[] = []
+    for (const r of radiators) {
+      if (!isUfhManifold(r)) continue
+      manifolds.push(await manifoldJson(r))
+      placed.add(r.radiatorId)
     }
     // A radiator in no room is still recorded, so it is still listed.
     const unassigned: string[] = []
     for (const r of radiators) if (!placed.has(r.radiatorId)) unassigned.push(await radiatorJson(r.radiatorId))
-    return { text: `{"rooms":[${rooms.join(',')}],"unassigned_radiators":[${unassigned.join(',')}]}` }
+    return {
+      text: `{"rooms":[${rooms.join(',')}],"ufh_manifolds":[${manifolds.join(',')}],"unassigned_radiators":[${unassigned.join(',')}]}`,
+    }
   }
 
   // ---- get_series -----------------------------------------------------------------

@@ -345,6 +345,15 @@ export class MatterController {
 
   // ---- value routing (attribute_data_cb) -------------------------------------------
 
+  /**
+   * Re-route a node's cached attribute values, as if just reported: for a pick
+   * that changed to a node already subscribed (the firmware resubscribed it).
+   */
+  reseed(nodeId: number): void {
+    const peer = this.peer(nodeId)
+    if (peer) this.seedPeer(peer)
+  }
+
   private seedPeer(peer: ClientNode): void {
     for (const e of this.endpointsOf(peer)) this.seedEndpoint(e)
   }
@@ -358,6 +367,8 @@ export class MatterController {
     'waterHeaterMode',
     'commodityPrice',
     'powerSource',
+    'booleanState',
+    'relativeHumidityMeasurement',
   ]
 
   private seedEndpoint(endpoint: Endpoint): void {
@@ -420,6 +431,16 @@ export class MatterController {
         if (Object.keys(patch).length) h.onHeatPump(nodeId, endpointId, patch)
         break
       }
+
+      case 'booleanState':
+        // Kept for heat pump nodes only: their "Defrost" endpoint is the defrost flag.
+        if (!this.nodes.hasDeviceType(nodeId, DEVICE_TYPE_HEAT_PUMP)) break
+        if (has('stateValue')) h.onHeatPump(nodeId, endpointId, { stateValue: typeof state.stateValue === 'boolean' ? state.stateValue : null })
+        break
+
+      case 'relativeHumidityMeasurement':
+        if (has('measuredValue')) h.onHumidity(nodeId, endpointId, toNum(state.measuredValue))
+        break
 
       case 'commodityPrice': {
         const patch: Parameters<Heating['onCommodityPrice']>[2] = {}

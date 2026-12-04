@@ -41,7 +41,7 @@ const json = (body: unknown) => ({ headers: { 'content-type': 'application/json'
 describe('REST API', () => {
   it('manages radiators and rooms with the firmware status codes', async () => {
     const { app } = await server()
-    const rad = { name: 'Bay', type: 1, output: 1500, flowSensorNodeId: 0, flowSensorEndpointId: 0, returnSensorNodeId: 0, returnSensorEndpointId: 0 }
+    const rad = { name: 'Bay', mqttName: '', type: 1, output: 1500, flowSensorNodeId: 0, flowSensorEndpointId: 0, returnSensorNodeId: 0, returnSensorEndpointId: 0 }
     let r = await app.inject({ method: 'POST', url: '/api/radiators', ...json(rad) })
     expect([r.statusCode, r.json()]).toEqual([200, { radiatorId: 1 }])
 
@@ -73,6 +73,56 @@ describe('REST API', () => {
     expect([r.statusCode, r.body]).toEqual([200, 'Done'])
     r = await app.inject({ method: 'POST', url: '/api/reset' })
     expect([r.statusCode, (await app.inject({ url: '/api/rooms' })).json()]).toEqual([200, []])
+  })
+
+  it('gives rooms shares of a UFH manifold, with the firmware errors', async () => {
+    const { app } = await server()
+    const emitter = { name: 'UFH', mqttName: '', type: 100, output: 0, flowSensorNodeId: 0, flowSensorEndpointId: 0, returnSensorNodeId: 0, returnSensorEndpointId: 0 }
+    await app.inject({ method: 'POST', url: '/api/radiators', ...json(emitter) })
+    await app.inject({ method: 'POST', url: '/api/radiators', ...json({ ...emitter, name: 'Rad', type: 1, output: 1000 }) })
+    const room = { name: 'Kitchen', targetTemperature: 2000, temperatureSensorNodeId: 0, temperatureSensorEndpointId: 0, radiatorIds: [] }
+    const post = (b: object) => app.inject({ method: 'POST', url: '/api/rooms', ...json({ ...room, ...b }) })
+    const refused = async (b: object, text: string) => expect([(await post(b)).statusCode, (await post(b)).body]).toEqual([400, text])
+
+    await refused({ radiatorIds: [1] }, "A UFH manifold cannot be one of a room's radiators; give the room a share of it instead")
+    await refused({ ufhShares: {} }, 'ufhShares must be an array')
+    await refused({ ufhShares: [{ emitterId: 1 }] }, 'Each UFH share needs a numeric emitterId and pct')
+    await refused({ ufhShares: [{ emitterId: 1, pct: 101 }] }, 'A UFH share must be 0 to 100')
+    await refused({ ufhShares: [{ emitterId: 9, pct: 10 }] }, 'A UFH share names an emitter that is not a UFH manifold')
+    await refused({ ufhShares: [{ emitterId: 2, pct: 10 }] }, 'A UFH share names an emitter that is not a UFH manifold')
+    await refused({ ufhShares: [{ emitterId: 1, pct: 10 }, { emitterId: 1, pct: 10 }] }, 'A room has two shares of one UFH manifold')
+
+    let r = await post({ ufhShares: [{ emitterId: 1, pct: 70 }, { emitterId: 1, pct: 0 }] })
+    expect(r.json()).toEqual({ roomId: 1 })
+    await refused({ name: 'Utility', ufhShares: [{ emitterId: 1, pct: 31 }] }, "The rooms' shares of a UFH manifold add up to more than 100%")
+    // A room's own share is not counted against it.
+    r = await app.inject({ method: 'PUT', url: '/api/rooms/1', ...json({ ...room, ufhShares: [{ emitterId: 1, pct: 100 }] }) })
+    expect([r.statusCode, r.body]).toEqual([200, 'Updated'])
+    expect((await app.inject({ url: '/api/rooms/1' })).json()).toMatchObject({ ufhShares: [{ emitterId: 1, name: 'UFH', pct: 100, input: null }], ufhInput: null })
+    expect((await app.inject({ method: 'PUT', url: '/api/rooms/9', ...json(room) })).statusCode).toBe(404)
+
+    r = await app.inject({ url: '/api/radiators/1' })
+    expect(r.json()).toMatchObject({ kind: 'ufhManifold', roomId: null, shares: [{ roomId: 1, roomName: 'Kitchen', pct: 100, input: null }] })
+    expect(r.json().ufh).toMatchObject({ loopCount: 0, maxPoints: 8, points: [], canCalibrate: false, predicted: [] })
+
+    // Not heating, so no calibration.
+    r = await app.inject({ method: 'PUT', url: '/api/radiators/1/loops', ...json({ loops: [2.5] }) })
+    expect([r.statusCode, r.body]).toEqual([409, 'The heat pump is not space heating. Read the loops and save them during a heating run.'])
+    r = await app.inject({ method: 'PUT', url: '/api/radiators/1/loops', ...json({ loops: [] }) })
+    expect([r.statusCode, r.body]).toEqual([400, 'Give between 1 and 16 loops'])
+    r = await app.inject({ method: 'PUT', url: '/api/radiators/2/loops', ...json({ loops: [2] }) })
+    expect([r.statusCode, r.body]).toEqual([404, 'No such UFH manifold'])
+    r = await app.inject({ method: 'DELETE', url: '/api/radiators/1/loops/0' })
+    expect([r.statusCode, r.body]).toEqual([404, 'No such calibration point'])
+
+    // No longer a manifold: the shares go.
+    r = await app.inject({ method: 'PUT', url: '/api/radiators/1', ...json({ ...emitter, type: 1 }) })
+    expect(r.statusCode).toBe(201)
+    expect((await app.inject({ url: '/api/rooms/1' })).json().ufhShares).toEqual([])
+    // And a radiator in a room cannot become one.
+    await app.inject({ method: 'PUT', url: '/api/rooms/1', ...json({ ...room, radiatorIds: [2] }) })
+    r = await app.inject({ method: 'PUT', url: '/api/radiators/2', ...json(emitter) })
+    expect([r.statusCode, r.body]).toEqual([400, 'This radiator is in a room; take it out of the room before making it a UFH manifold'])
   })
 
   it('validates the home picks and the settings', async () => {

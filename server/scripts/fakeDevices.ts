@@ -15,17 +15,24 @@
 //   8  heat pump space-heating thermostat  (769)
 //   9  hot water tank                      (1295)
 //  10  electricity tariff                  (1299, Commodity Price)
+//  11  outdoor humidity sensor             (775)
+//  12  heat pump defrost flag              (21, Boolean State, labelled "Defrost")
+//  13  UFH manifold flow temperature       (770)
+//  14  UFH manifold return temperature     (770)
 //
 // The heat pump cycles: heating runs, an off gap, a hot-water run, and so on,
-// with power, flow and temperatures following. --speed compresses the cycle
+// with power, flow and temperatures following. Each heating run has a
+// two-minute defrost, with the heat meter going negative. --speed compresses the cycle
 // (10 = a 60-minute cycle in 6). Commission it from the Devices page with the
 // printed manual code, then pick the endpoints on the Home page.
 
 import { Environment, MutableEndpoint, ServerNode, SupportedBehaviors, VendorId } from '@matter/main'
 import { ElectricalSensorEndpoint } from '@matter/main/endpoints'
 import {
+  ContactSensorDevice,
   ElectricalEnergyTariffDevice,
   HeatPumpDevice,
+  HumiditySensorDevice,
   TemperatureSensorDevice,
   ThermostatDevice,
   WaterHeaterDevice,
@@ -175,6 +182,18 @@ const tariff = await node.add(ElectricalEnergyTariffDevice.with(CommodityPriceSe
   },
 } as never)
 
+const humidity = await node.add(HumiditySensorDevice.with(Tagged), {
+  id: 'outdoor-humidity',
+  ...named('Outdoor humidity'),
+  relativeHumidityMeasurement: { measuredValue: 8500, minMeasuredValue: 0, maxMeasuredValue: 10000 },
+} as never)
+
+// On the heat pump's node, so the monitor reads it as the defrost flag.
+const defrost = await node.add(ContactSensorDevice.with(Tagged), { id: 'defrost', ...named('Defrost'), booleanState: { stateValue: false } } as never)
+
+const ufhFlow = await temp('ufh-flow', 'UFH flow', 3200)
+const ufhReturn = await temp('ufh-return', 'UFH return', 2900)
+
 await node.start()
 const codes = node.state.commissioning.pairingCodes
 if (!node.state.commissioning.commissioned) {
@@ -184,7 +203,8 @@ if (!node.state.commissioning.commissioned) {
 }
 
 // ---- simulation ----------------------------------------------------------------------
-// One cycle is 60 simulated minutes: heating 0-35, off 35-45, hot water 45-55, off 55-60.
+// One cycle is 60 simulated minutes: heating 0-35 (defrosting 20-22), off 35-45,
+// hot water 45-55, off 55-60.
 
 const jitter = (n: number) => (Math.random() - 0.5) * n
 const startedAt = Date.now()
@@ -196,6 +216,7 @@ let roomC = 19.5
 setInterval(() => {
   const minute = (((Date.now() - startedAt) / 60_000) * speed) % 60
   const heating = minute < 35
+  const defrosting = minute >= 20 && minute < 22
   const dhw = minute >= 45 && minute < 55
   const running = heating || dhw
 
@@ -209,7 +230,8 @@ setInterval(() => {
   const elecW = running ? (dhw ? 1900 : 750) + jitter(60) : 15 + jitter(4)
   const flowLph = running ? 1050 + jitter(30) : 0
   // Heat from flow and temperature difference (water: 1.163 W per l/h per K).
-  const heatW = running ? flowLph * 1.163 * (flowC - returnC) : 0
+  // A defrost draws heat back out of the water.
+  const heatW = defrosting ? -2500 + jitter(200) : running ? flowLph * 1.163 * (flowC - returnC) : 0
   const outdoorC = 6 + 2 * Math.sin((Date.now() - startedAt) / 3_600_000) + jitter(0.1)
 
   const c100 = (c: number) => Math.round(c * 100)
@@ -223,6 +245,10 @@ setInterval(() => {
   void heatMeter.set({
     heatMeter: { flow: Math.round(flowLph), flowTemperature: c100(flowC), returnTemperature: c100(returnC), power: Math.round(heatW * 1000) },
   } as never)
+  void humidity.set({ relativeHumidityMeasurement: { measuredValue: Math.round(8500 + jitter(400)) } } as never)
+  void defrost.set({ booleanState: { stateValue: defrosting } } as never)
+  void ufhFlow.set({ temperatureMeasurement: { measuredValue: c100(heating ? flowC - 4 : roomC + 3) } })
+  void ufhReturn.set({ temperatureMeasurement: { measuredValue: c100(heating ? flowC - 8 : roomC + 2.5) } })
   void spaceHeating.set({ thermostat: { localTemperature: c100(roomC), thermostatRunningState: { heat: heating } } } as never)
   void hotWater.set({
     thermostat: { localTemperature: c100(tankC), thermostatRunningState: { heat: dhw } },

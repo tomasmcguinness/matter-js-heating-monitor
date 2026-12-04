@@ -66,7 +66,9 @@ export interface RoomHeatLoss {
  * A room's predicted and measured heat loss (update_room_heat_loss). Nothing is
  * worked out from a reading that isn't there: without an outdoor temperature
  * every figure is 0 and flagged absent; the measured ones also need a room
- * temperature and a radiator output above zero.
+ * temperature and a heat input above zero. The input is the room's radiators
+ * plus its share of the UFH manifolds; a room with a share whose input is not
+ * known has no measured figure, since its radiators alone would understate it.
  */
 export function roomHeatLoss(input: {
   outdoorTemp: number | null
@@ -77,6 +79,8 @@ export function roomHeatLoss(input: {
   predictedPerDegree: number
   /** Outputs of the room's radiators that have one (W). */
   radiatorOutputs: number[]
+  /** The room's UFH input (W): null when absent, undefined when it has no shares. */
+  ufhInput?: number | null
 }): RoomHeatLoss {
   const out: RoomHeatLoss = {
     hasPredicted: false,
@@ -99,9 +103,11 @@ export function roomHeatLoss(input: {
     const currentDelta = input.roomTemp / 100 - input.outdoorTemp / 100
     out.predictedAtCurrent = trunc(currentDelta * input.predictedPerDegree)
 
-    const hasOutput = input.radiatorOutputs.length > 0
-    const total = input.radiatorOutputs.reduce((a, b) => a + b, 0) & 0xffff
-    if (hasOutput && total > 0 && currentDelta !== 0) {
+    const ufh = input.ufhInput
+    const hasOutput = input.radiatorOutputs.length > 0 || (ufh !== undefined && ufh !== null)
+    const total = input.radiatorOutputs.reduce((a, b) => a + b, ufh ?? 0)
+    const ufhMissing = ufh === null
+    if (hasOutput && !ufhMissing && total > 0 && currentDelta !== 0) {
       out.measuredPerDegree = trunc(total / currentDelta)
       out.measuredAtTarget = trunc(targetDelta * out.measuredPerDegree)
       out.measuredAtCurrent = trunc(currentDelta * out.measuredPerDegree)

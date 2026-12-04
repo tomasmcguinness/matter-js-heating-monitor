@@ -15,10 +15,14 @@
 
 import mqtt, { type MqttClient } from 'mqtt'
 import type { ConfigStore, MqttSettings, StoredRadiator, StoredRoom } from '../storage/index.js'
+import { isUfhManifold } from '../domain/ufh.js'
 import { log } from '../util/log.js'
 
 export const AVAILABILITY_TOPIC = 'heating_monitor/status'
 const HOME_STATE_TOPIC = 'heating_monitor/home'
+/** Retained: the rooms and emitters, for subscribers that model the house (config_topic.cpp). */
+export const CONFIG_TOPIC = 'heating_monitor/config'
+const CONFIG_SCHEMA = 1
 const PROJECT_URL = 'https://github.com/tomasmcguinness/matter-js-heating-monitor'
 const COALESCE_MS = 100
 
@@ -45,6 +49,7 @@ const HOME_SENSORS: Sensor[] = [
   { key: 'total_measured_heat_loss_per_degree', name: 'Measured heat loss', unit: 'W/°C' },
   { key: 'heating_running', name: 'Heating running', deviceClass: 'running', binary: true },
   { key: 'dhw_running', name: 'Hot water running', deviceClass: 'running', binary: true },
+  { key: 'defrosting', name: 'Defrosting', binary: true },
 ]
 
 const ROOM_SENSORS: Sensor[] = [
@@ -78,6 +83,7 @@ export class MqttService {
   #client: MqttClient | undefined
   #pending = new Map<string, { payload: string; retain: boolean }>()
   #timer: NodeJS.Timeout | undefined
+  #configPending = false
   /** Supplies the rooms and radiators to announce on connect. */
   children: () => { rooms: readonly StoredRoom[]; radiators: readonly StoredRadiator[] } = () => ({ rooms: [], radiators: [] })
 
@@ -125,6 +131,7 @@ export class MqttService {
       const { rooms, radiators } = this.children()
       for (const r of rooms) this.announceRoom(r)
       for (const r of radiators) this.announceRadiator(r)
+      this.markConfigPending()
     })
     client.on('error', e => log.warn('mqtt', `MQTT error: ${e.message}`))
     this.#client = client
@@ -165,6 +172,25 @@ export class MqttService {
   }
   publishRadiator(radiator: StoredRadiator, payload: Record<string, unknown>): void {
     this.publish(radiatorStateTopic(radiator), payload)
+  }
+
+  // ---- heating_monitor/config ---------------------------------------------------------
+
+  /**
+   * config_topic_mark_pending: after any room or emitter change. The firmware
+   * sends it from the next update_home(); here it goes out on the next turn of
+   * the event loop (or on the next connect).
+   */
+  markConfigPending(): void {
+    this.#configPending = true
+    setImmediate(() => this.publishConfigPending())
+  }
+
+  /** config_topic_publish_pending */
+  publishConfigPending(): void {
+    if (!this.#configPending || !this.connected) return
+    this.#configPending = false
+    this.publish(CONFIG_TOPIC, configPayload(this.homeDeviceId, this.children()), true)
   }
 
   // ---- discovery ------------------------------------------------------------------
@@ -263,5 +289,48 @@ export class MqttService {
 
   removeRadiator(radiatorId: number, mqttName: string): void {
     this.publish(`homeassistant/device/${this.childDeviceId('radiator', radiatorId, mqttName)}/config`, '', true)
+  }
+}
+
+const nameOrNull = (v: string) => (v ? v : null)
+
+/** The heating_monitor/config payload (config_topic.cpp build_room / build_emitter). */
+export function configPayload(
+  deviceId: string,
+  { rooms, radiators }: { rooms: readonly StoredRoom[]; radiators: readonly StoredRadiator[] },
+): Record<string, unknown> {
+  return {
+    schema: CONFIG_SCHEMA,
+    device_id: deviceId,
+    rooms: rooms.map(room => ({
+      id: room.roomId,
+      name: nameOrNull(room.name),
+      mqtt_name: nameOrNull(room.mqttName),
+      state_topic: roomStateTopic(room),
+      target_c: room.targetTemperature / 100,
+      heat_loss_w_per_c: room.heatLossPerDegree,
+      radiator_ids: [...room.radiatorIds],
+      ufh_shares: (room.ufhShares ?? []).map(s => ({ manifold_id: s.emitterId, pct: s.pct })),
+    })),
+    emitters: radiators.map(r => {
+      const e: Record<string, unknown> = {
+        id: r.radiatorId,
+        name: nameOrNull(r.name),
+        mqtt_name: nameOrNull(r.mqttName),
+        state_topic: radiatorStateTopic(r),
+        type: isUfhManifold(r) ? 'ufh' : 'radiator',
+        rated_w: r.output,
+      }
+      if (isUfhManifold(r)) {
+        // loop_flows_lpm and calibration_flow_lph predate the points: they carry the highest-flow one.
+        const loops = r.ufhLoopCount ?? 0
+        const points = r.ufhPoints ?? []
+        const top = points[points.length - 1]
+        e.loop_flows_lpm = top ? top.loopFlowDlpm.slice(0, loops).map(d => d / 10) : []
+        e.calibration_flow_lph = top ? top.refFlowLph : null
+        e.calibration_points = points.map(p => ({ loop_flows_lpm: p.loopFlowDlpm.slice(0, loops).map(d => d / 10), heat_meter_flow_lph: p.refFlowLph }))
+      }
+      return e
+    }),
   }
 }

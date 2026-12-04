@@ -7,11 +7,14 @@
 // firmware's ids were uint8 (at most 255); here they are unbounded.
 
 import type { RoomHeatLoss } from './calculations.js'
-import type { ConfigStore, RadiatorsData, RoomsData, SensorRef, StoredRadiator, StoredRoom } from '../storage/index.js'
+import { EMITTER_TYPE_UFH_MANIFOLD, clearUfhPoints } from './ufh.js'
+import type { ConfigStore, RadiatorsData, RoomsData, SensorRef, StoredRadiator, StoredRoom, UfhShare } from '../storage/index.js'
 
 export interface RoomLive {
   currentTemperature: number | null
   heatLoss: RoomHeatLoss
+  /** What the room's UFH shares come to now (W); null when absent or it has no shares. */
+  ufhInput: number | null
 }
 
 export interface RadiatorLive {
@@ -19,6 +22,8 @@ export interface RadiatorLive {
   returnTemp: number | null
   meanWaterTemperature: number | null
   heatOutput: number | null
+  /** A UFH manifold's flow now, from its calibration (l/h). */
+  ufhFlowLph: number | null
 }
 
 export const emptyHeatLoss = (): RoomHeatLoss => ({
@@ -39,7 +44,13 @@ export interface RoomInput {
   heatLossPerDegree: number
   temperatureSensor: SensorRef
   radiatorIds?: number[]
+  /** undefined leaves a room's shares as they are on update. */
+  ufhShares?: UfhShare[]
 }
+
+/** The room's share of a manifold, in percent; 0 when it has none. */
+export const roomUfhSharePct = (room: StoredRoom, emitterId: number): number =>
+  room.ufhShares?.find(s => s.emitterId === emitterId)?.pct ?? 0
 
 export class RoomRegistry {
   #data: RoomsData = { nextRoomId: 1, rooms: [] }
@@ -66,7 +77,7 @@ export class RoomRegistry {
 
   live(id: number): RoomLive {
     let l = this.#live.get(id)
-    if (!l) this.#live.set(id, (l = { currentTemperature: null, heatLoss: emptyHeatLoss() }))
+    if (!l) this.#live.set(id, (l = { currentTemperature: null, heatLoss: emptyHeatLoss(), ufhInput: null }))
     return l
   }
 
@@ -85,6 +96,7 @@ export class RoomRegistry {
       temperatureSensor: { ...input.temperatureSensor },
       radiatorIds: [...(input.radiatorIds ?? [])],
     }
+    setShares(room, input.ufhShares)
     this.#data.rooms.push(room)
     await this.save()
     return room
@@ -100,8 +112,23 @@ export class RoomRegistry {
     room.heatLossPerDegree = input.heatLossPerDegree
     room.temperatureSensor = { ...input.temperatureSensor }
     room.radiatorIds = [...(input.radiatorIds ?? [])]
+    if (input.ufhShares !== undefined) setShares(room, input.ufhShares)
     await this.save()
     return room
+  }
+
+  /**
+   * room_manager_forget_ufh_emitter: drop every room's share of a manifold that
+   * is being deleted or is no longer one. True if any room had one; does not save.
+   */
+  forgetUfhEmitter(emitterId: number): boolean {
+    let changed = false
+    for (const room of this.#data.rooms) {
+      if (!room.ufhShares?.some(s => s.emitterId === emitterId)) continue
+      setShares(room, room.ufhShares.filter(s => s.emitterId !== emitterId))
+      changed = true
+    }
+    return changed
   }
 
   async remove(id: number): Promise<StoredRoom | undefined> {
@@ -125,6 +152,13 @@ export class RoomRegistry {
     this.#live.clear()
     await this.save()
   }
+}
+
+/** set_room_ufh_shares: shares of 0% are dropped; none at all leaves no key. */
+function setShares(room: StoredRoom, shares: UfhShare[] | undefined): void {
+  const kept = (shares ?? []).filter(s => s.pct > 0).map(s => ({ emitterId: s.emitterId, pct: s.pct }))
+  if (kept.length) room.ufhShares = kept
+  else delete room.ufhShares
 }
 
 export interface RadiatorInput {
@@ -161,7 +195,7 @@ export class RadiatorRegistry {
 
   live(id: number): RadiatorLive {
     let l = this.#live.get(id)
-    if (!l) this.#live.set(id, (l = { flowTemp: null, returnTemp: null, meanWaterTemperature: null, heatOutput: null }))
+    if (!l) this.#live.set(id, (l = { flowTemp: null, returnTemp: null, meanWaterTemperature: null, heatOutput: null, ufhFlowLph: null }))
     return l
   }
 
@@ -191,6 +225,8 @@ export class RadiatorRegistry {
       flowSensor: { ...input.flowSensor },
       returnSensor: { ...input.returnSensor },
     })
+    // A calibration belongs to a manifold: it goes if the record stops being one.
+    if (r.type !== EMITTER_TYPE_UFH_MANIFOLD) clearUfhPoints(r)
     await this.save()
     return r
   }

@@ -2,7 +2,7 @@
 
 ## Project: Heating Monitor on matter.js
 
-This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32-heating-monitor`). It is a Matter controller that subscribes to temperature sensors, a heat meter, an electricity meter, a heat pump and a commodity price source. It works out radiator output, room heat loss and COP, records history, and serves the firmware's React UI, MQTT (Home Assistant discovery), emoncms uploads and an MCP server. See README.md for how to run it.
+This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32-heating-monitor`). It is a Matter controller that subscribes to temperature and humidity sensors, a heat meter, an electricity meter, a heat pump and a commodity price source. It works out radiator and UFH manifold output, room heat loss and COP, records history, time at target and a heat balance, and serves the firmware's React UI, MQTT (Home Assistant discovery), emoncms and MyHeatPump uploads and an MCP server. See README.md for how to run it.
 
 **Parity with the firmware is the goal.** REST paths, status codes, error texts, JSON shapes, units, WebSocket channels and algorithms match the firmware, so the shared React UI works against either. When changing behaviour, decide whether the firmware should change too. Deliberate differences are listed in the README under "Differences from the firmware"; add to that list rather than diverging silently.
 
@@ -13,7 +13,7 @@ This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32
 - `npm run dev` / `npm run dev:ui`: watch mode.
 - `npm test`: vitest, in `server/test`, with TZ pinned to Europe/London.
 - `npm run typecheck -w server`
-- `npm run fake-devices`: one simulated Matter node with every device the monitor reads (sensors, heat meter, electricity meter, heat pump, tariff).
+- `npm run fake-devices`: one simulated Matter node with every device the monitor reads (sensors, humidity, heat meter, electricity meter, heat pump with a defrost flag, tariff, UFH probes).
 - `npm run import-nvs -- nvs.bin [--dry-run]`: import the firmware's nodes, rooms, radiators, home picks and settings.
 - `npm run import-fabric -- nvs.bin [--dry-run]`: move the ESP32's Matter fabric (CA, fabric, IPK, peers) here.
 - `npm run import-sd -- <sdRoot>`: import the firmware's SD card history and subscription logs.
@@ -40,13 +40,15 @@ This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32
   - battery in half-percent;
   - time in unix seconds.
 - **Local time everywhere.** `main.ts` sets `process.env.TZ` from the zone saved on the Settings page (else config) before anything else runs. Every per-day key is a local `YYYY-MM-DD`. Use the helpers in `util/time.ts` and never use UTC date maths. Tests freeze "now" with `setClock`. A zone change applies at the next start, as on the firmware.
-- **Storage is an interface.** Domain code uses only `storage/types.ts`. The JSON implementation lives in `storage/json/`: `config/*.json`, `history/<home|room-N|rad-N>/<date>.ndjson`, `cache/cop-totals.json` and `subs/<date>.ndjson`. To add a database, implement `Storage` and add a driver to `createStorage`. Don't bypass the interface with `fs`.
+- **Storage is an interface.** Domain code uses only `storage/types.ts`. The JSON implementation lives in `storage/json/`: `config/*.json`, `history/<home|room-N|rad-N>/<date>.ndjson`, `balance/<date>.ndjson`, `cache/{cop-totals,comfort-days}.json` and `subs/<date>.ndjson`. To add a database, implement `Storage` and add a driver to `createStorage`. Don't bypass the interface with `fs`.
 
 ### Calculations (`domain/calculations.ts`, `domain/heating.ts`)
 
-- Radiator output is `output_dt50 / (50 / |MWT − room|)^1.3`. It is 0 W unless the heat pump is space heating, and absent without flow, return and a room reading.
-- Room heat loss uses the signed indoor − outdoor difference. The predicted figure needs an outdoor reading. The measured figure also needs a room reading and total radiator output above 0.
-- Heating and hot water running come from the Heat bit of ThermostatRunningState on the heat pump node's Thermostat (769) and Water Heater (1295) endpoints.
+- Radiator output is `output_dt50 / (50 / |MWT − room|)^1.3`. It is 0 W unless the heat pump is space heating and not defrosting, and absent without flow, return and a room reading.
+- **UFH manifolds** (`domain/ufh.ts`) are radiator records of type 100. They are in no room's `radiatorIds`; rooms take a percentage share (`ufhShares`) instead. A manifold's flow comes from calibration points (each loop's gauge reading paired with the heat meter's flow then), interpolated between points and scaled in proportion outside them. Output is `flow × 4186 × |flow − return| / 360000` W while space heating with no hot water and no defrost, and 0 W below a 0.5 °C drop. `Heating.updateUfhOutputs` works out every manifold, each room's UFH input and the home's UFH totals. Rooms sharing a manifold are recalculated at most every 30 s from heat meter flow reports (`updateUfhRooms`).
+- Room heat loss uses the signed indoor − outdoor difference. The predicted figure needs an outdoor reading. The measured figure also needs a room reading and a heat input (radiators plus UFH share) above 0, and none while a share's input is unknown.
+- Heating and hot water running come from the Heat bit of ThermostatRunningState on the heat pump node's Thermostat (769) and Water Heater (1295) endpoints. **Defrost** is a flag of its own: BooleanState on the heat pump node's endpoint labelled "Defrost", or the heat meter reading negative power (`homeIsDefrosting`).
+- Outdoor humidity is RelativeHumidityMeasurement from the picked endpoint only. It is recorded in history and pushed to MyHeatPump, not MQTT or emoncms.
 - The `home` WebSocket message is debounced by 250 ms. `radiator` and `room` messages are deltas.
 - Integer narrowing copies the C casts (`Math.trunc`), so figures agree with the firmware to the watt.
 
@@ -55,7 +57,9 @@ This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32
 - A sample every `loggingIntervalSeconds` (default 5), flushed every 60 s. An interval change applies from the next local midnight.
 - A day file keeps its own header. Samples are placed by timestamp against it, and gaps are padded with null rows. A file is append-only.
 - `/api/history` returns bucket means (`points`: default 500, max 2000, 0 = all), with energy integrated over every slot so totals don't depend on resolution.
-- Completed days' COP totals are cached; today's are worked out live.
+- The home record has the firmware's 20 version-3 fields (outdoor humidity is field 12, defrosting field 14); rooms record their target in field 2. Rows shorter than `FIELDS` (days written before) read back padded with null, so a missing defrost flag means unknown, not "no defrost".
+- Completed days' COP and defrost totals are cached; today's are worked out live. Bump `TOTALS_VERSION` when a day's summary changes.
+- `domain/comfort.ts` (time at target per room per day) and `domain/balance.ts` (heat meter vs emitters, 10-minute local buckets, space heating only) port `history_comfort.c` and `heat_balance*.{h,cpp}`. `test/ufh.test.ts` ports their host tests; keep them in step.
 
 ### MCP (`api/mcp.ts`, `domain/cycles.ts`, `domain/series.ts`)
 

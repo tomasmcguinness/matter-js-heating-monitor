@@ -222,13 +222,25 @@ export class EmoncmsUploader {
     const url = `${c.base_url.replace(/\/+$/, '')}/input/post`
     const body = new URLSearchParams({ node: c.node, fulljson: payload, time: String(ts) }).toString()
     let result: EmoncmsResult
-    try {
-      const res = await this.fetchImpl(url, {
+    const send = () =>
+      this.fetchImpl(url, {
         method: 'POST',
         headers: { Authorization: `Bearer ${c.api_key}`, 'Content-Type': 'application/x-www-form-urlencoded' },
         body,
         signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
       })
+    try {
+      let res: Response
+      try {
+        res = await send()
+      } catch (e) {
+        // A kept-alive connection the server has since closed fails at once; the
+        // firmware retries that once on a fresh one. A timeout is left to the
+        // backoff: retrying it would only hold the uploader for another 5 s.
+        const name = (e as Error).name
+        if (name === 'TimeoutError' || name === 'AbortError') throw e
+        res = await send()
+      }
       const text = (await res.text()).slice(0, RESPONSE_MAX)
       result = { success: res.status === 200 && isAccepted(text), http_status: res.status, response: text }
     } catch (e) {

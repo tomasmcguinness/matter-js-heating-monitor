@@ -9,6 +9,8 @@ export type ChartSeries = {
   // Series on the right-hand axis, for a quantity that cannot share the left one's scale --
   // watts against degrees, say. Everything else shares the left axis.
   axis?: "right";
+  // A dashed line, e.g. a target to read the measured line against: uPlot's dash pattern in px.
+  dash?: number[];
 };
 
 // Every chart joins this group, so hovering one draws the cursor at the same time on the others
@@ -35,13 +37,38 @@ export type ChartProps = {
   modes?: ModeSpan[];
 };
 
+// The width of each y axis, values and label together. Fixed rather than left to uPlot, so that
+// a chart reading "10000" lines up with one reading "2.5" -- see the axes below.
+const Y_AXIS_PX = 56;
+const Y_LABEL_PX = 20;
+
 // The strip's colours, and its height in CSS pixels. Idle time is left blank; time with no recorded
 // mode is grey, so an outage reads differently from the heat pump being off.
-const MODE_COLOURS = { heating: "#fd7e14", hotWater: "#6f42c1", noData: "#adb5bd" } as const;
-const MODE_LABELS = { heating: "Heating", hotWater: "Hot water", noData: "No data" } as const;
+const MODE_COLOURS = { heating: "#fd7e14", hotWater: "#6f42c1", noData: "#adb5bd", defrost: "#0dcaf0" } as const;
+const MODE_LABELS = { heating: "Heating", hotWater: "Hot water", noData: "No data", defrost: "Defrost" } as const;
 const MODE_BAR_PX = 8;
 // Clear space above and below the strip, between the plot's bottom edge and the time labels.
 const MODE_BAR_MARGIN_PX = 3;
+// Defrost has a thinner row of its own, just under the mode strip. It overlaps a heating or hot
+// water run rather than replacing it, so sharing the strip would hide whichever was drawn first --
+// on its own row a defrost in the middle of a hot water run shows as both.
+const DEFROST_BAR_PX = 4;
+const DEFROST_GAP_PX = 1;
+
+// Whether the spans include a heating or hot water run, rather than only defrosts. A chart given
+// defrosts alone (the heat balance charts) draws just the defrost row, with no empty strip above it.
+const hasRunModes = (modes: ModeSpan[] | undefined) => !!modes?.some((span) => span.mode !== "defrost");
+
+// The axis height the strip takes: the mode strip, plus a defrost row under it when the day has one.
+function stripHeightPx(modes: ModeSpan[] | undefined) {
+  const hasDefrost = !!modes?.some((span) => span.mode === "defrost");
+
+  if (!hasRunModes(modes)) {
+    return hasDefrost ? DEFROST_BAR_PX + 2 * MODE_BAR_MARGIN_PX : 0;
+  }
+
+  return MODE_BAR_PX + 2 * MODE_BAR_MARGIN_PX + (hasDefrost ? DEFROST_GAP_PX + DEFROST_BAR_PX : 0);
+}
 
 // Fills each span just under the plot area, in the x axis's tick zone, so the strip never covers a
 // line running along the bottom of the plot. Positions come from the x scale, so the strip stays
@@ -50,6 +77,8 @@ function drawModes(u: uPlot, modes: ModeSpan[]) {
   const { ctx, bbox } = u;
   const barHeight = MODE_BAR_PX * devicePixelRatio;
   const top = bbox.top + bbox.height + MODE_BAR_MARGIN_PX * devicePixelRatio;
+  const defrostTop = hasRunModes(modes) ? top + barHeight + DEFROST_GAP_PX * devicePixelRatio : top;
+  const defrostHeight = DEFROST_BAR_PX * devicePixelRatio;
   const right = bbox.left + bbox.width;
 
   ctx.save();
@@ -60,7 +89,12 @@ function drawModes(u: uPlot, modes: ModeSpan[]) {
 
     if (x1 > x0) {
       ctx.fillStyle = MODE_COLOURS[span.mode];
-      ctx.fillRect(x0, top, x1 - x0, barHeight);
+
+      if (span.mode === "defrost") {
+        ctx.fillRect(x0, defrostTop, x1 - x0, defrostHeight);
+      } else {
+        ctx.fillRect(x0, top, x1 - x0, barHeight);
+      }
     }
   }
 
@@ -135,6 +169,7 @@ export function Chart({
 
     const drawn = smooth ? smoothData(data) : data;
     const hasModes = !!modes && modes.length > 0;
+    const stripPx = stripHeightPx(modes);
 
     // uPlot sizes itself once, so it is rebuilt on data change and on resize rather than
     // being asked to reflow.
@@ -161,6 +196,7 @@ export function Chart({
                 label: s.label,
                 stroke: s.stroke,
                 width: 1.5,
+                ...(s.dash ? { dash: s.dash } : {}),
                 spanGaps: false,
                 scale: right ? "y2" : "y",
                 ...(smooth ? { paths: uPlot.paths.spline!() } : {}),
@@ -182,16 +218,20 @@ export function Chart({
             // by the same amount, so the time labels move down to clear it.
             hasModes
               ? {
-                  ticks: { size: MODE_BAR_PX + 2 * MODE_BAR_MARGIN_PX },
-                  size: 50 + MODE_BAR_PX + 2 * MODE_BAR_MARGIN_PX - 10,
+                  ticks: { size: stripPx },
+                  size: 50 + stripPx - 10,
                 }
               : {},
-            { label: unit },
-            // Only drawn when something is on it. Its grid is off so the two axes' gridlines
-            // don't overlay each other at unrelated values.
-            ...(rightUnit
-              ? [{ label: rightUnit, scale: "y2", side: 1, grid: { show: false } }]
-              : []),
+            // Every chart gets the same fixed space on both sides, so their plot areas -- and the
+            // hour marks under them -- line up down the page. Without a right-hand axis a chart
+            // would otherwise be wider than one with, and its hours would drift out of step.
+            { label: unit || " ", size: Y_AXIS_PX, labelSize: Y_LABEL_PX },
+            // The right-hand axis when something is on it, with its grid off so the two axes'
+            // gridlines don't overlay each other at unrelated values. Otherwise an empty one that
+            // only takes up the same room.
+            rightUnit
+              ? { label: rightUnit, scale: "y2", side: 1, grid: { show: false }, size: Y_AXIS_PX, labelSize: Y_LABEL_PX }
+              : { label: " ", scale: "y", side: 1, grid: { show: false }, ticks: { show: false }, values: () => [], size: Y_AXIS_PX, labelSize: Y_LABEL_PX },
           ],
         },
         drawn,
@@ -213,15 +253,15 @@ export function Chart({
       <div ref={holder} />
       {modes && modes.length > 0 && (
         <div className="text-muted small" style={{ textAlign: "center" }}>
-          {(["heating", "hotWater", "noData"] as const)
-            .filter((mode) => mode !== "noData" || modes.some((span) => span.mode === "noData"))
+          {(["heating", "hotWater", "noData", "defrost"] as const)
+            .filter((mode) => (mode !== "noData" && mode !== "defrost" && hasRunModes(modes)) || modes.some((span) => span.mode === mode))
             .map((mode) => (
             <span key={mode} style={{ margin: "0 8px" }}>
               <span
                 style={{
                   display: "inline-block",
                   width: "12px",
-                  height: `${MODE_BAR_PX}px`,
+                  height: `${mode === "defrost" ? DEFROST_BAR_PX : MODE_BAR_PX}px`,
                   marginRight: "4px",
                   background: MODE_COLOURS[mode],
                 }}

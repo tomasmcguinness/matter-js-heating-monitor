@@ -1,25 +1,29 @@
 // Import the ESP32 heating monitor's SD card into the JSON store: the day
-// files (HMS1: home-<date> at the root, room-<id>/<date>, rad-<id>/<date>) and
-// the subscription logs (SUBL: subs/<date>).
+// files (HMS1: home-<date> at the root, room-<id>/<date>, rad-<id>/<date>),
+// the subscription logs (SUBL: subs/<date>) and the heat balance
+// (BALN: balance/<date>).
 //
 //   npm run import-sd -- <sdRoot> [--data <dataDir>] [--overwrite] [--dry-run]
 //
 // Run it with the server stopped. Days already in the store are kept unless
 // --overwrite; subscription-log days already there are always kept. The COP
-// totals cache (cop-totals) is not read: it is rebuilt from the imported days
-// on the next start. Import the configuration ("npm run import-nvs") so the
+// totals and comfort caches (cop-totals, comfort-days) are not read: they are
+// rebuilt from the imported days on the next start. sensor-* files, the
+// firmware's per-sensor logs, have no counterpart here and are skipped. Import the configuration ("npm run import-nvs") so the
 // room and radiator ids the files are named by mean the same rooms.
 
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { KIND_HOME, KIND_RADIATOR, KIND_ROOM, UNSIGNED_MASK, type SeriesDay, type SeriesKind, type Storage, type SubscriptionEvent } from '../storage/types.js'
 import { HistoryTotals } from '../domain/history.js'
+import { Comfort } from '../domain/comfort.js'
+import type { BalanceDay, BalanceRecord } from '../storage/types.js'
 
 export const HISTORY_MAGIC = 0x31534d48 // 'HMS1'
 export const HISTORY_VERSION = 2
-// Firmware with the defrost flag (feature/ufh-emitters) widened the home record
-// to 40 bytes as version 3. Its first 28 bytes are the version 2 record, so the
-// importer keeps those and drops the appended fields (defrosting and spares).
+// Firmware with the defrost flag widened the home record to 40 bytes as
+// version 3: the version 2 record's 14 fields, then defrosting and spares.
+// Version 2 days read back with those null.
 const HISTORY_HOME_V3_VERSION = 3
 const HISTORY_HOME_V3_RECORD_SIZE = 40
 const HISTORY_HEADER_SIZE = 16
@@ -30,7 +34,36 @@ const SUBLOG_HEADER_SIZE = 8
 const SUBLOG_RECORD_SIZE = 24
 const SUBLOG_ALIVE = 8
 
+export const BALANCE_MAGIC = 0x4e4c4142 // 'BALN'
+const BALANCE_HEADER_SIZE = 8
+const BALANCE_RECORD_SIZE = 32
+
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+/**
+ * One heat balance day (storage/heat_balance.cpp): an 8-byte header (u32
+ * magic, u8 version, u8 record size, u16 bucket seconds -- 0 in version 1,
+ * whose buckets were an hour), then 32-byte records.
+ */
+export function parseBalanceFile(buf: Buffer): BalanceDay | null {
+  if (buf.length < BALANCE_HEADER_SIZE || buf.readUInt32LE(0) !== BALANCE_MAGIC) return null
+  const version = buf.readUInt8(4)
+  if (buf.readUInt8(5) !== BALANCE_RECORD_SIZE) return null
+  const bucketSeconds = version === 1 ? 3600 : version === 2 ? buf.readUInt16LE(6) : 0
+  if (!bucketSeconds) return null
+  const buckets: BalanceRecord[] = []
+  for (let off = BALANCE_HEADER_SIZE; off + BALANCE_RECORD_SIZE <= buf.length; off += BALANCE_RECORD_SIZE) {
+    buckets.push({
+      start: buf.readUInt32LE(off),
+      countedSeconds: buf.readUInt16LE(off + 4),
+      unknownSeconds: buf.readUInt16LE(off + 6),
+      heatMeterWh: buf.readInt32LE(off + 8),
+      radiatorsWh: buf.readInt32LE(off + 12),
+      ufhWh: buf.readInt32LE(off + 16),
+    })
+  }
+  return { bucketSeconds, buckets }
+}
 
 /**
  * One HMS1 day file (history_format.h): a 16-byte header, then packed records
@@ -49,7 +82,7 @@ export function parseHistoryFile(buf: Buffer, expectKind?: SeriesKind): SeriesDa
   const homeV3 = kind === KIND_HOME && version === HISTORY_HOME_V3_VERSION && recordSize === HISTORY_HOME_V3_RECORD_SIZE
   if (!v2 && !homeV3) return null
   const mask = UNSIGNED_MASK[kind]
-  const fields = RECORD_SIZE[kind] / 2
+  const fields = recordSize / 2
   const rows: (number | null)[][] = []
   // A record cut short by a power cut mid-write is dropped.
   for (let off = HISTORY_HEADER_SIZE; off + recordSize <= buf.length; off += recordSize) {
@@ -83,7 +116,7 @@ export function parseSublogFile(buf: Buffer): SubscriptionEvent[] | null {
 }
 
 export interface SdFile {
-  kind: SeriesKind | 'sublog'
+  kind: SeriesKind | 'sublog' | 'balance'
   id: number
   date: string
   file: string
@@ -108,7 +141,15 @@ export async function findSdFiles(root: string): Promise<SdFile[]> {
     }
     if (!ent.isDirectory()) continue
     const inst = /^(room|rad)-(\d+)$/.exec(name)
-    const kind: SdFile['kind'] | undefined = inst ? (inst[1] === 'room' ? KIND_ROOM : KIND_RADIATOR) : name === 'subs' ? 'sublog' : undefined
+    const kind: SdFile['kind'] | undefined = inst
+      ? inst[1] === 'room'
+        ? KIND_ROOM
+        : KIND_RADIATOR
+      : name === 'subs'
+        ? 'sublog'
+        : name === 'balance'
+          ? 'balance'
+          : undefined
     if (kind === undefined) continue
     for (const f of await list(path.join(root, name))) {
       if (f.isFile() && DATE_RE.test(f.name)) out.push({ kind, id: inst ? Number(inst[2]) : 0, date: f.name, file: path.join(root, name, f.name) })
@@ -120,6 +161,7 @@ export async function findSdFiles(root: string): Promise<SdFile[]> {
 export interface ImportReport {
   days: number
   sublog: number
+  balance: number
   kept: number
   bad: number
 }
@@ -127,7 +169,7 @@ export interface ImportReport {
 /** Import every recognised file under `roots`. */
 export async function importDirs(storage: Storage, roots: string[], opts: { overwrite?: boolean; dryRun?: boolean } = {}): Promise<ImportReport> {
   const { overwrite = false, dryRun = false } = opts
-  const counts: ImportReport = { days: 0, kept: 0, bad: 0, sublog: 0 }
+  const counts: ImportReport = { days: 0, kept: 0, bad: 0, sublog: 0, balance: 0 }
   for (const root of roots) {
     for (const f of await findSdFiles(root)) {
       const buf = await readFile(f.file)
@@ -141,6 +183,19 @@ export async function importDirs(storage: Storage, roots: string[], opts: { over
         } else {
           if (!dryRun) await storage.subscriptions.append(f.date, events)
           counts.sublog++
+        }
+        continue
+      }
+      if (f.kind === 'balance') {
+        const bal = parseBalanceFile(buf)
+        if (!bal) {
+          counts.bad++
+          console.warn(`  not a heat balance day: ${f.file}`)
+        } else if (!overwrite && (await storage.balance.readDay(f.date))) {
+          counts.kept++
+        } else {
+          if (!dryRun) await storage.balance.putDay(f.date, bal)
+          counts.balance++
         }
         continue
       }
@@ -158,7 +213,10 @@ export async function importDirs(storage: Storage, roots: string[], opts: { over
       counts.days++
     }
   }
-  if (!dryRun && counts.days) await new HistoryTotals(storage.history, storage.caches).invalidate()
+  if (!dryRun && counts.days) {
+    await new HistoryTotals(storage.history, storage.caches).invalidate()
+    await new Comfort(storage.history, storage.caches, () => null).invalidate()
+  }
   return counts
 }
 
@@ -193,7 +251,7 @@ async function main(argv: string[]) {
 
   const counts = await importDirs(storage, roots, { overwrite, dryRun })
   console.log(
-    `${dryRun ? 'Would import' : 'Imported'} ${counts.days} history day(s) and ${counts.sublog} subscription-log day(s); ` +
+    `${dryRun ? 'Would import' : 'Imported'} ${counts.days} history day(s), ${counts.balance} heat balance day(s) and ${counts.sublog} subscription-log day(s); ` +
       `kept ${counts.kept} already present${counts.bad ? `; skipped ${counts.bad} unreadable` : ''}.`,
   )
 }

@@ -2,7 +2,6 @@ import { NavLink } from "react-router"
 import Temperature from "./Temperature"
 import { useCallback, useEffect, useState } from "react";
 import FlowRate from "./FlowRate";
-// import Power from "./Power";
 import Voltage from "./Voltage";
 import Current from "./Current";
 import ElectricalPower from "./ElectricalPower";
@@ -12,12 +11,15 @@ import SubscriptionPill from "./SubscriptionPill";
 import HeatPump, { type HeatPumpData } from "./HeatPump";
 import PageHeader from "./PageHeader";
 import { useHome } from "./HomeContext";
+import Power from "./Power";
 
 function Home() {
 
   let [averageInternalTemperature, setAverageInternalTemperature] = useState<number | null | undefined>(undefined);
   let [cop, setCop] = useState<number | null | undefined>(undefined);
   let [outdoorTemperature, setOutdoorTemperature] = useState<number | null | undefined>(undefined);
+  const [outdoorHumidity, setOutdoorHumidity] = useState<number | null | undefined>(undefined);
+  const [outdoorHumiditySensorNodeId, setOutdoorHumiditySensorNodeId] = useState<number | undefined>(undefined);
   let [outdoorTemperatureSensorNodeId, setOutdoorTemperatureSensorNodeId] = useState<number | undefined>(undefined);
   let [outdoorTemperatureSensorSubscription, setOutdoorTemperatureSensorSubscription] = useState<string | undefined>(undefined);
   let [heatMeterNodeId, setHeatMeterNodeId] = useState<number | undefined>(undefined);
@@ -30,6 +32,8 @@ function Home() {
   // let [totalMeasuredHeatLoss, setTotalMeasuredHeatLoss] = useState<number | undefined>(undefined);
   let [radiatorCount, setRadiatorCount] = useState<number | undefined>(undefined);
   let [totalRadiatorOutput, setTotalRadiatorOutput] = useState<number | undefined>(undefined);
+  const [ufhManifoldCount, setUfhManifoldCount] = useState<number | undefined>(undefined);
+  const [totalUfhOutput, setTotalUfhOutput] = useState<number | null | undefined>(undefined);
   let [heatPumpNodeId, setHeatPumpNodeId] = useState<number | undefined>(undefined);
   let [heatPumpSubscription, setHeatPumpSubscription] = useState<string | undefined>(undefined);
   let [heatPump, setHeatPump] = useState<HeatPumpData | null | undefined>(undefined);
@@ -53,6 +57,8 @@ function Home() {
 
     setOutdoorTemperature(data.outdoorTemperature);
     setOutdoorTemperatureSensorNodeId(data.outdoorTemperatureSensorNodeId);
+    setOutdoorHumidity(data.outdoorHumidity);
+    setOutdoorHumiditySensorNodeId(data.outdoorHumiditySensorNodeId);
     setOutdoorTemperatureSensorSubscription(data.outdoorTemperatureSensorSubscription);
 
     setHeatMeterNodeId(data.heatMeterNodeId);
@@ -66,6 +72,8 @@ function Home() {
     // setTotalMeasuredHeatLoss(data.measuredHeatLossAtCurrentTemperature);
     setRadiatorCount(data.radiatorCount);
     setTotalRadiatorOutput(data.totalRadiatorOutput);
+    setUfhManifoldCount(data.ufhManifoldCount);
+    setTotalUfhOutput(data.totalUfhOutput);
 
     setHeatPumpNodeId(data.heatPumpNodeId);
     setHeatPumpSubscription(data.heatPumpSubscription);
@@ -88,6 +96,15 @@ function Home() {
     }
   }, [home, applyHome]);
 
+
+  // Everything the emitters are giving out: radiators plus UFH. With manifolds whose output is
+  // unknown (uncalibrated, or a probe with no reading) the total is unknown too, rather than a
+  // radiators-only figure that looks complete.
+  const totalOutput = totalRadiatorOutput === undefined
+    ? undefined
+    : ufhManifoldCount
+      ? (totalUfhOutput === null || totalUfhOutput === undefined ? null : totalRadiatorOutput + totalUfhOutput)
+      : totalRadiatorOutput;
   return (
     <>
       <PageHeader title="Home">
@@ -115,6 +132,11 @@ function Home() {
             {outdoorTemperatureSensorNodeId === 0 ?
               <span>No outdoor temperature sensor is configured. <NavLink to={`/edit`}>Configure one</NavLink>.</span> :
               <p className="card-title"><h3><Temperature>{outdoorTemperature}</Temperature></h3></p>}
+            {/* Only once a humidity sensor is picked; it is optional, so no "configure one" prompt. */}
+            {!!outdoorHumiditySensorNodeId &&
+              <p className="card-text text-body-secondary mb-0">
+                {outdoorHumidity === null || outdoorHumidity === undefined ? "-" : `${(outdoorHumidity / 100).toFixed(0)}%`} humidity
+              </p>}
           </div>
         </div>
         <div className="card">
@@ -192,7 +214,7 @@ function Home() {
             Radiator Output
           </div>
           <div className="card-body">
-            <p className="card-title"><h3>{totalRadiatorOutput}W</h3></p>
+            <p className="card-title"><h3><Power>{totalRadiatorOutput}</Power></h3></p>
           </div>
         </div>
         <div className="card">
@@ -200,7 +222,17 @@ function Home() {
             UFH Output
           </div>
           <div className="card-body">
-            <p className="card-title"><h3>N/A</h3></p>
+            {ufhManifoldCount === 0 ?
+              <span>No UFH manifolds. <NavLink to={`/emitters`}>Add one</NavLink>.</span> :
+              <p className="card-title"><h3><Power>{totalUfhOutput}</Power></h3></p>}
+          </div>
+        </div>
+        <div className="card">
+          <div className="card-header">
+            Total
+          </div>
+          <div className="card-body">
+            <p className="card-title"><h3><Power>{totalOutput}</Power></h3></p>
           </div>
         </div>
       </div>
