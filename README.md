@@ -13,6 +13,8 @@ The React UI is the firmware's UI, unchanged apart from its Vite config. REST pa
 
 ## Quick start
 
+Requires Node.js 22.13 or later (matter.js's `@matter/nodejs` does not support 22.0–22.12).
+
 ```bash
 npm install
 npm run build        # builds ui/dist and server/dist
