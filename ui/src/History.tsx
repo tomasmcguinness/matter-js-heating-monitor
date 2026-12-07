@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Chart, DateToolbar } from "./HistoryChart";
+import { useNavigate } from "react-router";
 import {
+  HOME_COL,
+  HOME_FIELDS,
   modeSpans,
   toPlotData,
   todayISO,
@@ -18,45 +21,10 @@ import HeatBalance from "./HeatBalance";
 // History records quantities, not sensors, so these columns stay continuous across a sensor
 // being replaced or re-paired.
 //
-// Field order matches rec_home_t in firmware/main/storage/history_format.h. The firmware
-// also sends the names in "fields", but the chart needs to know which is which, so the
-// order is relied on here and asserted against that list below. The reserved columns are
-// placeholders for quantities not yet recorded; they always read null.
-const FIELDS = [
-  "heatPowerW",
-  "elecPowerW",
-  "flowTempC100",
-  "returnTempC100",
-  "flowLph",
-  "outdoorTempC100",
-  "averageInternalTempC100",
-  "copX100",
-  "dhwRunning",
-  "elecVoltageDv",
-  "elecCurrentCa",
-  "heatingRunning",
-  "outdoorHumidityC100",
-  "reserved2",
-  "defrosting",
-  "reserved3",
-  "reserved4",
-  "reserved5",
-  "reserved6",
-  "reserved7",
-];
-
-// Column index within a point row. Element 0 is the timestamp, so a field's index is its
-// record position plus one.
-const COL = {
-  heatPower: 1,
-  elecPower: 2,
-  flowTemp: 3,
-  returnTemp: 4,
-  outdoorTemp: 6,
-  averageInternalTemp: 7,
-  cop: 8,
-  outdoorHumidity: 13,
-} as const;
+// History.tsx and HistoryTimeline.tsx both chart by position, so the order in HOME_FIELDS is
+// asserted against the device's list below.
+const FIELDS = HOME_FIELDS;
+const COL = HOME_COL;
 
 const POWER_SERIES = [
   { label: "Heat out", stroke: "#d9534f" },
@@ -165,6 +133,16 @@ function History() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [totals, setTotals] = useState<TotalsResponse | null>(null);
+  const navigate = useNavigate();
+
+  // Full screen needs a user gesture, so it is asked for here in the click rather than when the
+  // timeline mounts. A browser that refuses still gets the timeline, as an overlay on the page.
+  const openTimeline = () => {
+    document.documentElement.requestFullscreen?.().catch(() => {
+      /* the overlay covers the page regardless */
+    });
+    navigate("/history/timeline");
+  };
 
   const load = useCallback(async (forDate: string) => {
     setLoading(true);
@@ -252,7 +230,12 @@ function History() {
     <>
       <PageHeader title="History" />
 
-      <DateToolbar date={date} setDate={setDate} />
+      <div className="d-flex flex-wrap align-items-start" style={{ gap: "10px" }}>
+        <DateToolbar date={date} setDate={setDate} />
+        <button className="btn btn-outline-primary ms-auto" style={{ marginBottom: "20px" }} onClick={openTimeline}>
+          Full screen timeline
+        </button>
+      </div>
 
       {loading && <p>Loading&hellip;</p>}
 

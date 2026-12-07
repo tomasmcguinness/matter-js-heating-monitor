@@ -37,3 +37,69 @@
         justify-self: start;
     }
 }
+
+/* HistoryTimeline: a full-screen overlay. The scroller holds a spacer as wide as the loaded history,
+   and the stage inside it sticks to the left edge, so the charts are only ever one screen wide while
+   the scrollbar, trackpad and touch scrolling work natively. */
+.timeline-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1050;
+    display: flex;
+    flex-direction: column;
+    background: var(--bs-body-bg, #fff);
+}
+
+.timeline-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 1.25rem;
+    padding: 0.5rem 1rem;
+    border-bottom: 1px solid var(--bs-border-color, #dee2e6);
+}
+
+.timeline-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 0.75rem;
+}
+
+.timeline-swatch {
+    display: inline-block;
+    width: 12px;
+    height: 3px;
+    margin-right: 4px;
+    vertical-align: middle;
+}
+
+.timeline-scroller {
+    flex: 1;
+    min-height: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+}
+
+.timeline-spacer {
+    position: relative;
+    height: 100%;
+}
+
+.timeline-stage {
+    position: sticky;
+    left: 0;
+    height: 100%;
+    overflow: hidden;
+    cursor: grab;
+}
+
+.timeline-stage.dragging {
+    cursor: grabbing;
+}
+
+/* uPlot toggles a series when its legend entry is clicked, which would fall out of step with the
+   toolbar's checkboxes, so the legend here only reads out the hovered values. */
+.timeline-stage .u-legend {
+    pointer-events: none;
+}

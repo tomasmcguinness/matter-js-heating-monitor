@@ -450,3 +450,84 @@ export async function loadRadiatorSeries(
     return { ...radiator, points: [], error: String(e) };
   }
 }
+
+// The home series' record layout, matching rec_home_t in firmware/main/storage/history_format.h.
+// The firmware also sends the names in "fields", but the charts need to know which is which, so
+// the order is relied on and checked against that list. The reserved columns are placeholders for
+// quantities not yet recorded; they always read null.
+export const HOME_FIELDS = [
+  "heatPowerW",
+  "elecPowerW",
+  "flowTempC100",
+  "returnTempC100",
+  "flowLph",
+  "outdoorTempC100",
+  "averageInternalTempC100",
+  "copX100",
+  "dhwRunning",
+  "elecVoltageDv",
+  "elecCurrentCa",
+  "heatingRunning",
+  "outdoorHumidityC100",
+  "reserved2",
+  "defrosting",
+  "reserved3",
+  "reserved4",
+  "reserved5",
+  "reserved6",
+  "reserved7",
+];
+
+// Column index within a home point row. Element 0 is the timestamp, so a field's index is its
+// record position plus one.
+export const HOME_COL = {
+  heatPower: 1,
+  elecPower: 2,
+  flowTemp: 3,
+  returnTemp: 4,
+  outdoorTemp: 6,
+  averageInternalTemp: 7,
+  cop: 8,
+  outdoorHumidity: 13,
+} as const;
+
+// Local midnight at the start of an ISO date, in unix seconds.
+export function localMidnight(iso: string): number {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(y, m - 1, d).getTime() / 1000;
+}
+
+// Several home days joined into one series, oldest first, for the continuous timeline. Where the
+// gap between one day's last point and the next day's first is more than two buckets -- a day not
+// recorded, or the device off -- an all-null row goes between them, so the line breaks there rather
+// than being drawn straight across the outage. Mode spans are each day's, in order.
+export function mergeDays(days: HistoryResponse[]): { points: (number | null)[][]; modes: ModeSpan[] } {
+  const sorted = days
+    .filter((d) => (d.points?.length ?? 0) > 0)
+    .sort((a, b) => (a.points![0][0] as number) - (b.points![0][0] as number));
+
+  const points: (number | null)[][] = [];
+  const modes: ModeSpan[] = [];
+
+  for (const day of sorted) {
+    const dayPoints = day.points!;
+    const bucketWidth = (day.interval ?? 0) * (day.stride ?? 1);
+    const last = points[points.length - 1];
+
+    if (last) {
+      const lastTs = last[0] as number;
+      const firstTs = dayPoints[0][0] as number;
+
+      if (firstTs - lastTs > 2 * Math.max(bucketWidth, 1)) {
+        points.push([lastTs + 1, ...new Array<null>(last.length - 1).fill(null)]);
+      }
+    }
+
+    for (const point of dayPoints) {
+      points.push(point);
+    }
+    modes.push(...modeSpans(day));
+  }
+
+  return { points, modes };
+}

@@ -25,6 +25,7 @@ import RoomHistory from "./RoomHistory.tsx";
 import { WebSocketProvider } from './WSContext.jsx'
 import { HomeProvider } from './HomeContext.tsx'
 import History from "./History.tsx";
+import HistoryTimeline from "./HistoryTimeline.tsx";
 import Settings from "./Settings.tsx";
 import Status from "./Status.tsx";
 import Diagnostics from "./Diagnostics.tsx";
@@ -119,6 +120,7 @@ function App() {
             <Route path="/devices/:nodeId/commissioning" element={<CommissioningWindow />} />
 
             <Route path="/history" element={<History />} />
+            <Route path="/history/timeline" element={<HistoryTimeline />} />
 
             <Route path="/settings" element={<Settings />} />
 
