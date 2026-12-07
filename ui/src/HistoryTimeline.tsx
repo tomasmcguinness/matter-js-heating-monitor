@@ -32,7 +32,7 @@ import {
 // works against the firmware as well.
 //
 // The scroller holds a spacer as wide as the loaded span at one screen per day, and the charts sit
-// in a stage that sticks to its left edge. Scrolling moves the x scale of every pane rather than
+// in a stage that sticks to its left edge. Scrolling moves the chart's x scale rather than
 // the canvases, so a canvas is only ever one screen wide however much history is loaded.
 
 // The width of the view.
@@ -45,9 +45,9 @@ const DAY_POINTS = 720;
 // How far back to go when the device could not say where its history starts.
 const MAX_DAYS_BACK = 400;
 const REFRESH_MS = 60_000;
-// Room under each pane's plot for uPlot's legend row.
+// Room under the plot for uPlot's legend row.
 const LEGEND_PX = 30;
-// The bottom pane's strip of heat pump modes, with room for a defrost row.
+// The strip of heat pump modes under the plot, with room for a defrost row.
 const STRIP_PX = MODE_BAR_PX + 2 * MODE_BAR_MARGIN_PX + DEFROST_GAP_PX + DEFROST_BAR_PX;
 const STORAGE_KEY = "historyTimeline.series";
 
@@ -128,9 +128,9 @@ const formatTime = (ts: number) =>
     minute: "2-digit",
   });
 
-// A faint line at each local midnight in view, and on the top pane the date beside it, so the day
+// A faint line at each local midnight in view, with the date beside it, so the day
 // stays clear while scrolling. Stepped by calendar day, so a clock change does not skew it.
-function drawMidnights(u: uPlot, labelled: boolean) {
+function drawMidnights(u: uPlot) {
   const { ctx, bbox } = u;
   const min = u.scales.x.min;
   const max = u.scales.x.max;
@@ -159,31 +159,29 @@ function drawMidnights(u: uPlot, labelled: boolean) {
     ctx.lineTo(x, bbox.top + bbox.height);
     ctx.stroke();
 
-    if (labelled) {
-      const label = day.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
-      ctx.fillText(label, x + 4 * devicePixelRatio, bbox.top + 2 * devicePixelRatio);
-    }
+    const label = day.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
+    ctx.fillText(label, x + 4 * devicePixelRatio, bbox.top + 2 * devicePixelRatio);
   }
 
   ctx.restore();
 }
 
-type PaneProps = {
-  group: Group;
-  shown: SeriesDef[];
+type ShownSeries = SeriesDef & { group: Group };
+
+type ChartProps = {
+  shown: ShownSeries[];
   data: uPlot.AlignedData;
   modes: ModeSpan[];
-  isTop: boolean;
-  isBottom: boolean;
   width: number;
   height: number;
   getView: () => View;
-  register: (id: string, plot: uPlot | null) => void;
+  register: (plot: uPlot | null) => void;
 };
 
-// One unit's worth of series on its own plot. Rebuilt when the series shown or its place in the
-// stack change; new data, new modes and a new size are applied to the plot it has.
-function TimelinePane({ group, shown, data, modes, isTop, isBottom, width, height, getView, register }: PaneProps) {
+// Every ticked series on one plot, with a y scale and axis per unit in use: the first on the left,
+// the rest on the right. Rebuilt when the series shown change; new data, new modes and a new size
+// are applied to the plot it has.
+function TimelineChart({ shown, data, modes, width, height, getView, register }: ChartProps) {
   const holder = useRef<HTMLDivElement>(null);
   const plot = useRef<uPlot | null>(null);
   const dataRef = useRef(data);
@@ -203,8 +201,8 @@ function TimelinePane({ group, shown, data, modes, isTop, isBottom, width, heigh
       return;
     }
 
-    const valueOf = (_u: uPlot, v: number | null) =>
-      v === null || v === undefined ? "--" : `${v.toFixed(group.decimals)} ${group.unit}`.trim();
+    // The units in use, in toolbar order, each with its own scale.
+    const groups = GROUPS.filter((g) => shown.some((s) => s.group.id === g.id));
 
     const u = new uPlot(
       {
@@ -228,25 +226,34 @@ function TimelinePane({ group, shown, data, modes, isTop, isBottom, width, heigh
             stroke: s.stroke,
             width: 1.5,
             spanGaps: false,
-            value: valueOf,
+            scale: s.group.id,
+            value: (_u: uPlot, v: number | null) =>
+              v === null || v === undefined ? "--" : `${v.toFixed(s.group.decimals)} ${s.group.unit}`.trim(),
           })),
         ],
         hooks: {
           draw: [
             (u: uPlot) => {
-              drawMidnights(u, isTop);
-              if (isBottom && modesRef.current.length > 0) {
+              drawMidnights(u);
+              if (modesRef.current.length > 0) {
                 drawModes(u, modesRef.current);
               }
             },
           ],
         },
         axes: [
-          // Only the bottom pane carries the time axis, with its ticks lengthened over the mode strip.
-          isBottom ? { ticks: { size: STRIP_PX }, size: 50 + STRIP_PX - 10 } : { show: false },
-          // The same fixed space on both sides of every pane, so their plot areas line up.
-          { label: group.unit || " ", size: Y_AXIS_PX, labelSize: Y_LABEL_PX },
-          { label: " ", scale: "y", side: 1, grid: { show: false }, ticks: { show: false }, values: () => [], size: Y_AXIS_PX, labelSize: Y_LABEL_PX },
+          // The time axis, its ticks lengthened over the mode strip.
+          { ticks: { size: STRIP_PX }, size: 50 + STRIP_PX - 10 },
+          // Only the left-hand axis draws gridlines, so the others' don't overlay them at unrelated
+          // values. COP has no unit, so its axis is labelled by name.
+          ...groups.map((g, i) => ({
+            scale: g.id,
+            label: g.unit || g.title,
+            side: i === 0 ? 3 : 1,
+            grid: { show: i === 0 },
+            size: Y_AXIS_PX,
+            labelSize: Y_LABEL_PX,
+          })),
         ],
       },
       dataRef.current,
@@ -254,16 +261,16 @@ function TimelinePane({ group, shown, data, modes, isTop, isBottom, width, heigh
     );
 
     plot.current = u;
-    register(group.id, u);
+    register(u);
 
     return () => {
-      register(group.id, null);
+      register(null);
       u.destroy();
       plot.current = null;
     };
     // `shown` is keyed by shownKey; getView and register are stable.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [group, shownKey, isTop, isBottom]);
+  }, [shownKey]);
 
   useEffect(() => {
     const u = plot.current;
@@ -303,7 +310,7 @@ function HistoryTimeline() {
   const scroller = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const rangeLabel = useRef<HTMLSpanElement>(null);
-  const plots = useRef(new Map<string, uPlot>());
+  const plot = useRef<uPlot | null>(null);
 
   // The view's right-hand edge in unix seconds, and whether it is held at `end`. Kept in refs and
   // applied straight to the plots, so scrolling does not re-render.
@@ -320,13 +327,9 @@ function HistoryTimeline() {
 
   const getView = useCallback((): View => ({ min: viewMax.current - WINDOW_SEC, max: viewMax.current }), []);
 
-  const register = useCallback((id: string, plot: uPlot | null) => {
-    if (plot) {
-      plots.current.set(id, plot);
-      plot.setScale("x", getView());
-    } else {
-      plots.current.delete(id);
-    }
+  const register = useCallback((u: uPlot | null) => {
+    plot.current = u;
+    u?.setScale("x", getView());
   }, [getView]);
 
   const close = useCallback(() => {
@@ -399,14 +402,12 @@ function HistoryTimeline() {
     loadDates(next).then(() => applyRef.current());
   }, [canLoadOlder, loadDates]);
 
-  // Puts the view on every pane, writes the range into the toolbar, and asks for older days when
+  // Puts the view on the chart, writes the range into the toolbar, and asks for older days when
   // the view is within a screen of the left end of what is loaded.
   const applyView = useCallback(() => {
     const view = getView();
 
-    for (const plot of plots.current.values()) {
-      plot.setScale("x", view);
-    }
+    plot.current?.setScale("x", view);
     if (rangeLabel.current) {
       rangeLabel.current.textContent = `${formatTime(view.min)} – ${formatTime(view.max)}`;
     }
@@ -602,7 +603,7 @@ function HistoryTimeline() {
 
   const merged = useMemo(() => mergeDays([...days.values()]), [days]);
 
-  // With nothing loaded yet, two empty rows spanning the loaded range, so the panes still draw
+  // With nothing loaded yet, two empty rows spanning the loaded range, so the chart still draws
   // their axes rather than uPlot being handed no data.
   const points = useMemo(() => {
     if (merged.points.length > 0) {
@@ -612,17 +613,14 @@ function HistoryTimeline() {
     return [[loadedStart, ...empty], [end, ...empty]];
   }, [merged, loadedStart, end]);
 
-  const panes = useMemo(
-    () =>
-      GROUPS.map((group) => {
-        const shown = group.series.filter((s) => shownKeys.has(s.key));
-        const data = toPlotData(points, shown.map((s) => s.col), shown.map((s) => s.scale));
-        return { group, shown, data };
-      }).filter((pane) => pane.shown.length > 0),
-    [points, shownKeys]
+  const shown = useMemo(
+    () => GROUPS.flatMap((group) => group.series.filter((s) => shownKeys.has(s.key)).map((s) => ({ ...s, group }))),
+    [shownKeys]
   );
-
-  const paneHeight = panes.length > 0 ? Math.floor(size.height / panes.length) : 0;
+  const chartData = useMemo(
+    () => toPlotData(points, shown.map((s) => s.col), shown.map((s) => s.scale)),
+    [points, shown]
+  );
   const modeKinds = (["heating", "hotWater", "noData", "defrost"] as const).filter((mode) =>
     merged.modes.some((span) => span.mode === mode)
   );
@@ -698,23 +696,18 @@ function HistoryTimeline() {
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
           >
-            {size.width > 0 &&
-              panes.map((pane, i) => (
-                <TimelinePane
-                  key={pane.group.id}
-                  group={pane.group}
-                  shown={pane.shown}
-                  data={pane.data}
-                  modes={merged.modes}
-                  isTop={i === 0}
-                  isBottom={i === panes.length - 1}
-                  width={size.width}
-                  height={paneHeight}
-                  getView={getView}
-                  register={register}
-                />
-              ))}
-            {panes.length === 0 && (
+            {size.width > 0 && shown.length > 0 && (
+              <TimelineChart
+                shown={shown}
+                data={chartData}
+                modes={merged.modes}
+                width={size.width}
+                height={size.height}
+                getView={getView}
+                register={register}
+              />
+            )}
+            {shown.length === 0 && (
               <p className="text-muted text-center mt-5">Tick something in the bar above to draw it.</p>
             )}
           </div>
