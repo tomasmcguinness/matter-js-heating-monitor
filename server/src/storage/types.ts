@@ -143,12 +143,30 @@ export interface MyHeatPumpSettings {
   interval_s: number
 }
 
+/** The InfluxDB export (no firmware counterpart). Written with the v2 write API. */
+export interface InfluxDbSettings {
+  enabled: boolean
+  /** e.g. http://localhost:8086; /api/v2/write is appended. */
+  url: string
+  /** Empty for InfluxDB 1.8 and 3, which ignore it. */
+  org: string
+  /** For InfluxDB 1.8, database/retention-policy. */
+  bucket: string
+  /** Sent as `Authorization: Token <token>` when set. Never logged or returned. */
+  token: string
+}
+
+/** How far the InfluxDB export has got: every sample at or before `exportedUntil` has been written. */
+export interface InfluxDbCursor {
+  exportedUntil: number
+}
+
 export interface TimeSettings {
   zone: string
   ntp_server: string
 }
 
-export type SettingsKind = 'mqtt' | 'emoncms' | 'time' | 'myheatpump'
+export type SettingsKind = 'mqtt' | 'emoncms' | 'time' | 'myheatpump' | 'influxdb' | 'influxdb-cursor'
 
 export interface ConfigStore {
   getNodes(): Promise<NodesData | null>

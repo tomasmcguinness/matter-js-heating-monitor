@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import EmoncmsSettings from "./EmoncmsSettings";
+import InfluxDbSettings from "./InfluxDbSettings";
 import MyHeatPumpSettings from "./MyHeatPumpSettings";
 import MqttSettings from "./MqttSettings";
 import TimeSettings from "./TimeSettings";
@@ -82,6 +83,8 @@ function Settings() {
       <EmoncmsSettings />
 
       <MyHeatPumpSettings />
+
+      <InfluxDbSettings />
     </>
   )
 }

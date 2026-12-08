@@ -7,7 +7,7 @@ It:
 1. Acts as a **Matter controller**. It commissions temperature and humidity sensors, a heat meter, an electricity meter, a heat pump (thermostat, hot-water tank and defrost flag) and a commodity price source, and subscribes to them. Matter support comes from [matter.js](https://github.com/matter-js/matter.js).
 2. Works out each **radiator's output** from its flow and return temperatures, each **UFH manifold's output** from its calibrated loop flows, each **room's heat loss** (predicted from the survey figure, measured from its radiators and its share of the manifolds) and the heat pump's **COP**, split between space heating and hot water. Emitters give no output during a **defrost**.
 3. Records **history** every few seconds for the home, each room and each radiator, with daily energy and COP totals (and what defrosting used), each room's **time at target**, and a **heat balance** of the heat meter against the emitters in 10-minute buckets.
-4. Publishes to **Home Assistant** over MQTT (with discovery and a retained `heating_monitor/config` topic), uploads to **emoncms**, pushes to **MyHeatPump**, and serves an **MCP server** so an assistant can answer questions about cycling and COP.
+4. Publishes to **Home Assistant** over MQTT (with discovery and a retained `heating_monitor/config` topic), uploads to **emoncms**, pushes to **MyHeatPump**, writes its history to **InfluxDB**, and serves an **MCP server** so an assistant can answer questions about cycling and COP.
 
 The React UI is the firmware's UI, unchanged apart from its Vite config. REST paths, JSON shapes and units match the firmware, so the UI and the iOS companion app work against either.
 
@@ -84,7 +84,7 @@ Settings are applied in this order, each overriding the one before:
 | `HEATING_LOG_LEVEL` | info | App log level |
 | `MATTER_LOG_LEVEL` | notice | matter.js log level |
 
-MQTT, emoncms, MyHeatPump and the time zone are set on the Settings page, as on the firmware.
+MQTT, emoncms, MyHeatPump and the time zone are set on the Settings page, as on the firmware. So is the InfluxDB export, which the firmware doesn't have (see [InfluxDB](#influxdb)).
 
 The controller needs mDNS (UDP 5353) and IPv6 link-local on the LAN, as any Matter controller does. In Docker, use `--network host`. Thread devices need a Thread border router on the LAN, just as the ESP32 did.
 
@@ -93,7 +93,7 @@ The controller needs mDNS (UDP 5353) and IPv6 link-local on the LAN, as any Matt
 All data is JSON under `HEATING_DATA_DIR`. Domain code only ever sees the interfaces in [`server/src/storage/types.ts`](server/src/storage/types.ts), so a database can replace the files by implementing `Storage` and adding a driver to `createStorage()`.
 
 ```
-config/nodes.json, rooms.json, radiators.json, home.json, settings-<mqtt|emoncms|myheatpump|time>.json
+config/nodes.json, rooms.json, radiators.json, home.json, settings-<mqtt|emoncms|myheatpump|time|influxdb|influxdb-cursor>.json
 history/home/<date>.ndjson       one header line, then one row per slot (the firmware's record fields, null = no reading)
 history/room-<id>/<date>.ndjson
 history/rad-<id>/<date>.ndjson
@@ -151,6 +151,32 @@ How the fabric import works:
 - It registers the firmware's devices as commissioned peers. Matter node IDs continue from the firmware's counter.
 - It works with esp-matter's default (test) credentials issuer, whose keys live in NVS. Builds that use NVS encryption or a custom issuer can't be imported.
 
+## InfluxDB
+
+The **InfluxDB** section of the Settings page writes everything the history records to an InfluxDB bucket. It uses the v2 write API (`/api/v2/write`, gzip, second precision), so it works with InfluxDB 2, and with 1.8 and 3 through their compatibility endpoints. For 1.8, the bucket is `database/retention-policy`, the token is `username:password` and the organisation is left empty.
+
+| Measurement | Tags | Fields |
+|---|---|---|
+| `heating_home` | | `heat_output_w`, `electrical_input_w`, `flow_temp_c`, `return_temp_c`, `flow_rate_lph`, `outdoor_temp_c`, `outdoor_humidity_pct`, `indoor_temp_c`, `cop`, `voltage_v`, `current_a`, `heating_running`, `dhw_running`, `defrosting` |
+| `heating_room` | `room`, `room_id` | `temperature_c`, `target_temp_c` |
+| `heating_radiator` | `radiator`, `radiator_id` | `flow_temp_c`, `return_temp_c` (UFH manifolds included) |
+
+- **Units:** plain units (°C, W, V, A, l/h, %). The flags are integers 0/1, so a mean over a window is the fraction of time on. Everything else is a float.
+- **What is sent:** one point per series every history interval (`loggingIntervalSeconds`, default 5 s). A missing reading is left out of the point, never sent as 0.
+- **What isn't sent:** derived figures that the history doesn't store either, such as radiator output and room heat loss. Work them out from these fields in a query.
+- **Tags:** the `room` and `radiator` tags are the current names. Renaming a room starts a new series under the new name. Group by `room_id` or `radiator_id` to follow a room or radiator across renames.
+
+Live points are queued in memory and written every 10 seconds. A cursor saved in `config/settings-influxdb-cursor.json` records how far the export has got, and anything the queue can't supply is read back from the history files, one day at a time. That covers a restart, InfluxDB being down for a few hours, or the export being switched off for a while. Failed writes are retried with backoff from 5 s to 5 min. InfluxDB permanently rejects a batch with HTTP 400 or 422 (malformed data), so such batches are counted as `rejected` and skipped instead.
+
+The first time the export is switched on, it starts from that moment. To send older days, pick a date under **Backfill from** and press **Backfill**, or `POST /api/influxdb/backfill` with `{"from": "2026-01-01"}`. With no date it starts at the first day recorded. A backfill only moves the cursor back, and writing a point again overwrites it, so running one twice does no harm. Backfill an SD card import (`npm run import-sd`) the same way.
+
+| Endpoint | |
+|---|---|
+| `GET` / `PUT /api/influxdb/config` | `enabled`, `url`, `org`, `bucket`, `token` (write-only, so `token_set` is returned; empty keeps the saved one, `"clear_token": true` removes it) |
+| `GET /api/influxdb/status` | `exported_until`, `catching_up`, `queued`, `last_success`, `last_error`, `writes_ok`, `writes_failed`, `points_written`, `rejected`, `overflows` |
+| `POST /api/influxdb/test` | writes the home's current readings once, even while disabled |
+| `POST /api/influxdb/backfill` | `{"from": "YYYY-MM-DD"}`, optional |
+
 ## MCP
 
 `POST /mcp` is a stateless MCP server with the firmware's five read-only tools:
@@ -177,7 +203,8 @@ server/src/
                                    calculations), calculations, ufh (manifold curve and output),
                                    history (logger, totals, defrost, API body), comfort, balance,
                                    subscriptionLog, timeSettings, cycles + series (MCP)
-  services/                        mqtt (Home Assistant discovery, config topic), emoncms, myheatpump
+  services/                        mqtt (Home Assistant discovery, config topic), emoncms, myheatpump,
+                                   influxdb (history export and backfill)
   storage/                         interfaces + JSON implementation
   api/                             Fastify routes (same paths and shapes as the firmware), /ws, /mcp
   tools/                           import-nvs, import-sd, import-fabric, NVS partition reader
@@ -198,6 +225,7 @@ ui/                                React 19 + Vite (from firmware/html_app)
 - **`heating_monitor/config`** is published on the next turn of the event loop after a change. The firmware published it from its next `update_home()`.
 - **Changing the outdoor humidity pick** re-reads the new sensor's value from the subscription matter.js already holds. The firmware resubscribed both nodes.
 - **emoncms** retries once after any transport failure that isn't a timeout. The firmware retried only when the failure was on a reused connection; Node's `fetch` doesn't say whether its connection was reused.
+- **InfluxDB.** The export, its Settings section and `/api/influxdb/*` exist only here. The Settings section asks for `/api/influxdb/config` and stays hidden on a 404, so the shared UI shows nothing extra on the firmware. The history logger has a record hook (`HistoryLogger.onRecord`) and reports how far it has flushed (`flushedUntil`) for the export.
 - **Ids.** Room and radiator ids are not capped at 255. MCP series ids such as `room_300_temp_c` resolve.
 - **Time.** The OS keeps the clock. The NTP server setting is stored and shown but not used. The time zone saved on the Settings page applies at the next start, as on the firmware.
 - **Home Assistant device id** is derived from the host name (`heating_monitor_<hash>`) instead of the Ethernet MAC. Set `HEATING_DEVICE_ID` to keep the ESP32's id, so Home Assistant sees the same device.

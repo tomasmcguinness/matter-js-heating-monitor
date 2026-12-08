@@ -96,6 +96,13 @@ export interface Sources {
   radiators(): [number, number | null, number | null][]
 }
 
+/** One series' record from a tick: what is appended to its day file. */
+export interface SampledRecord {
+  kind: SeriesKind
+  id: number
+  row: (number | null)[]
+}
+
 interface Pending {
   kind: SeriesKind
   id: number
@@ -117,6 +124,9 @@ export class HistoryLogger {
   afterFlush: (() => Promise<void>)[] = []
   /** Run on each tick that records, with the tick's time and length (the heat balance). */
   onSample: ((now: number, seconds: number) => void)[] = []
+  /** Run on each tick that records, with every series' record (the InfluxDB export). */
+  onRecord: ((now: number, records: SampledRecord[]) => void)[] = []
+  #flushedUntil = 0
 
   constructor(
     private store: HistoryStore,
@@ -131,6 +141,14 @@ export class HistoryLogger {
   /** The interval today's files are being written at. */
   get activeInterval(): number {
     return this.#interval
+  }
+
+  /**
+   * The newest sample this process has written to the day files; 0 before the
+   * first flush. Every sample at or before it is readable from the store.
+   */
+  get flushedUntil(): number {
+    return this.#flushedUntil
   }
 
   setInterval(seconds: number): void {
@@ -174,11 +192,22 @@ export class HistoryLogger {
         if (this.#started) this.#arm()
       }
     }
-    const push = (kind: SeriesKind, id: number, row: (number | null)[]) => this.#pending.push({ kind, id, baseTs, ts: now, row })
+    const records: SampledRecord[] = []
+    const push = (kind: SeriesKind, id: number, row: (number | null)[]) => {
+      this.#pending.push({ kind, id, baseTs, ts: now, row })
+      records.push({ kind, id, row })
+    }
     push(KIND_HOME, 0, homeRow(this.sources.home()))
     for (const [id, t, target] of this.sources.rooms()) push(KIND_ROOM, id, roomRow(t, target))
     for (const [id, f, r] of this.sources.radiators()) push(KIND_RADIATOR, id, radiatorRow(f, r))
     for (const fn of this.onSample) fn(now, this.#interval)
+    for (const fn of this.onRecord) {
+      try {
+        fn(now, records)
+      } catch (e) {
+        log.warn('history', `Record listener failed: ${(e as Error).message}`)
+      }
+    }
   }
 
   /** Write what has been sampled; each (series, day) is one append. */
@@ -207,6 +236,7 @@ export class HistoryLogger {
           log.warn('history', `History write failed for kind ${kind} id ${id}: ${(e as Error).message}`)
         }
       }
+      for (const p of batch) if (p.ts > this.#flushedUntil) this.#flushedUntil = p.ts
       for (const fn of this.afterFlush) {
         try {
           await fn()

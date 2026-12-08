@@ -1,4 +1,5 @@
-// Settings and status: /api/mqtt/config, /api/emoncms/*, /api/time/config
+// Settings and status: /api/mqtt/config, /api/emoncms/*, /api/influxdb/* (no
+// firmware counterpart), /api/time/config
 // (app_main.cpp) and /api/status (storage/status_api.c).
 
 import os from 'node:os'
@@ -93,6 +94,39 @@ export function registerSettingsRoutes(app: FastifyInstance, monitor: Monitor): 
     return monitor.myheatpump.configJson()
   })
   app.get('/api/myheatpump/status', async () => monitor.myheatpump.statusJson())
+
+  // ---- InfluxDB (no firmware counterpart) ------------------------------------------
+  // Fields left out keep their saved values. An empty token keeps the stored
+  // one, and "clear_token": true removes it.
+  const influx = monitor.influxdb
+  app.get('/api/influxdb/config', async () => influx.configJson())
+  app.put('/api/influxdb/config', async (req, reply) => {
+    const b = body(req)
+    const bad = 'The URL must start with http:// or https://, and the bucket must not be empty.'
+    const s = strings(b, ['url', 'org', 'bucket', 'token'])
+    if (!s) return sendText(reply, 400, bad)
+    const ok = await influx.update(
+      { ...s, enabled: typeof b.enabled === 'boolean' ? b.enabled : undefined },
+      b.clear_token === true,
+    )
+    if (!ok) return sendText(reply, 400, bad)
+    return influx.configJson()
+  })
+  app.get('/api/influxdb/status', async () => influx.statusJson())
+  app.post('/api/influxdb/test', async (_req, reply) => {
+    const t = await influx.test()
+    // Nothing was sent, and `response` says why.
+    if (!t.sent) reply.code(409)
+    return t.result
+  })
+  // {"from": "YYYY-MM-DD"} writes the history again from that day; without it, from the first day recorded.
+  app.post('/api/influxdb/backfill', async (req, reply) => {
+    const from = body(req).from
+    if (from !== undefined && typeof from !== 'string') return sendText(reply, 400, 'The date must be YYYY-MM-DD')
+    const r = await influx.backfill(from)
+    if (!r.ok) return sendText(reply, r.reason.startsWith('The date') ? 400 : 409, r.reason)
+    return { from: r.from, ...influx.statusJson() }
+  })
 
   // ---- time ------------------------------------------------------------------------
   app.get('/api/time/config', async () => time.json())

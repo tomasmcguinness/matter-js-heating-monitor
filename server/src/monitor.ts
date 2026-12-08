@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { HeatingConfig } from './config.js'
-import { createStorage, type Storage } from './storage/index.js'
+import { KIND_ROOM, createStorage, type Storage } from './storage/index.js'
 import { NodeRegistry } from './domain/nodes.js'
 import { RadiatorRegistry, RoomRegistry } from './domain/rooms.js'
 import { CommodityPriceReadings, HeatPumpReadings, HomeState } from './domain/home.js'
@@ -21,6 +21,7 @@ import { MatterController } from './matter/controller.js'
 import { MqttService } from './services/mqtt.js'
 import { EmoncmsUploader } from './services/emoncms.js'
 import { MyHeatPumpPusher } from './services/myheatpump.js'
+import { InfluxDbExporter } from './services/influxdb.js'
 import { MdnsResponder } from './net/mdnsResponder.js'
 import { log } from './util/log.js'
 
@@ -59,6 +60,7 @@ export class Monitor {
   readonly mqtt: MqttService
   readonly emoncms: EmoncmsUploader
   readonly myheatpump: MyHeatPumpPusher
+  readonly influxdb: InfluxDbExporter
   readonly mdns: MdnsResponder
   readonly startedAt = Date.now()
   /** Broadcast hook set by the WebSocket server. */
@@ -129,6 +131,19 @@ export class Monitor {
       },
       overrides.fetch,
     )
+    this.influxdb = new InfluxDbExporter(
+      cs,
+      {
+        history: this.storage.history,
+        flushedUntil: () => this.history.flushedUntil,
+        interval: () => this.history.activeInterval,
+        name: (kind, id) => (kind === KIND_ROOM ? this.rooms.find(id)?.name : this.radiators.find(id)?.name) ?? null,
+        home: () => this.home.live,
+      },
+      overrides.fetch,
+    )
+    this.history.onRecord.push((now, records) => this.influxdb.record(now, records))
+    this.history.afterFlush.push(async () => void this.influxdb.kick())
     this.matter = new MatterController(
       { ...config.matter, storagePath: path.join(config.dataDir, 'matter') },
       this.nodes,
@@ -147,12 +162,13 @@ export class Monitor {
     await this.mqtt.load()
     await this.emoncms.load()
     await this.myheatpump.load()
+    await this.influxdb.load()
     await this.time.load()
     if (this.home.config.loggingIntervalSeconds) this.history.setInterval(this.home.config.loggingIntervalSeconds)
     this.heating.updateAllRoomsHeatLoss()
   }
 
-  /** Start background work: Matter, history, MQTT, emoncms, mDNS. */
+  /** Start background work: Matter, history, MQTT, emoncms, InfluxDB, mDNS. */
   async start(): Promise<void> {
     this.sublog.record(0, SUBLOG_BOOT)
     if (this.config.matter.enabled) {
@@ -170,6 +186,7 @@ export class Monitor {
     this.mqtt.start()
     this.emoncms.start()
     this.myheatpump.start()
+    this.influxdb.start()
     try {
       this.mdns.start()
     } catch (e) {
@@ -183,6 +200,8 @@ export class Monitor {
     this.myheatpump.stop()
     this.heating.stop()
     await this.history.stop()
+    // After the last flush, so the cursor saved covers what was queued.
+    await this.influxdb.stop()
     await this.mqtt.stop()
     await this.matter.stop()
   }

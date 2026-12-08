@@ -1,0 +1,498 @@
+// The InfluxDB export. The firmware has no counterpart (README, "Differences
+// from the firmware").
+//
+// InfluxDB is sent the history as it is recorded: every series' record on every
+// history tick, in plain units, through the v2 write API (InfluxDB 2, and 1.8
+// and 3 through their v2 compatibility endpoints):
+//
+//   heating_home                                   heat_output_w, electrical_input_w, flow_temp_c, ...
+//   heating_room,room=<name>,room_id=<id>          temperature_c, target_temp_c
+//   heating_radiator,radiator=<name>,radiator_id=<id>  flow_temp_c, return_temp_c
+//
+// A missing reading is left out of its line, and a record with no reading at
+// all is not sent. Flags (heating, hot water, defrost) are integers 0/1 so they
+// average into a duty fraction; everything else is a float.
+//
+// What has been written is a cursor, saved with the settings: every sample at
+// or before `exportedUntil` is in InfluxDB. Live records queue in memory and
+// are written every few seconds. Anything the queue cannot supply -- after a
+// restart, an outage long enough to overflow it, a period with the export
+// turned off, or a backfill, which only moves the cursor back -- is read from
+// the history day files, one local day at a time, before the queue is drained.
+// Writing a point again overwrites it, so a re-sent stretch does no harm.
+
+import { gzipSync } from 'node:zlib'
+import {
+  H,
+  KIND_HOME,
+  KIND_RADIATOR,
+  KIND_ROOM,
+  R,
+  type ConfigStore,
+  type HistoryStore,
+  type InfluxDbCursor,
+  type InfluxDbSettings,
+  type SeriesKind,
+} from '../storage/index.js'
+import type { HomeLive } from '../domain/home.js'
+import { homeRow, type SampledRecord } from '../domain/history.js'
+import { addDays, clockIsSet, dayStart, isValidDate, localDate, nowUnix } from '../util/time.js'
+import { log } from '../util/log.js'
+
+export const DEFAULT_INFLUXDB: InfluxDbSettings = {
+  enabled: false,
+  url: 'http://localhost:8086',
+  org: '',
+  bucket: 'heating',
+  token: '',
+}
+
+const PUMP_MS = 10_000
+const BATCH_LINES = 5000
+/** About three hours of a large house at 5 s; past this the queue is dropped and the files fill in. */
+const QUEUE_MAX_LINES = 200_000
+const BACKOFF_MIN_MS = 5000
+const BACKOFF_MAX_MS = 300_000
+const CURSOR_SAVE_MS = 60_000
+const HTTP_TIMEOUT_MS = 30_000
+const RESPONSE_MAX = 200
+
+export const MEASUREMENT_HOME = 'heating_home'
+export const MEASUREMENT_ROOM = 'heating_room'
+export const MEASUREMENT_RADIATOR = 'heating_radiator'
+
+interface FieldDef {
+  /** Position in the history record. */
+  field: number
+  name: string
+  /** stored value / divisor = value in the field's unit. */
+  divisor: number
+  /** Written as an integer 0/1. */
+  flag?: boolean
+}
+
+/** Named as the MCP series are. */
+const HOME_FIELDS: readonly FieldDef[] = [
+  { field: H.heatPowerW, name: 'heat_output_w', divisor: 1 },
+  { field: H.elecPowerW, name: 'electrical_input_w', divisor: 1 },
+  { field: H.flowTempC100, name: 'flow_temp_c', divisor: 100 },
+  { field: H.returnTempC100, name: 'return_temp_c', divisor: 100 },
+  { field: H.flowLph, name: 'flow_rate_lph', divisor: 1 },
+  { field: H.outdoorTempC100, name: 'outdoor_temp_c', divisor: 100 },
+  { field: H.outdoorHumidityC100, name: 'outdoor_humidity_pct', divisor: 100 },
+  { field: H.averageInternalTempC100, name: 'indoor_temp_c', divisor: 100 },
+  { field: H.copX100, name: 'cop', divisor: 100 },
+  { field: H.elecVoltageDv, name: 'voltage_v', divisor: 10 },
+  { field: H.elecCurrentCa, name: 'current_a', divisor: 100 },
+  { field: H.heatingRunning, name: 'heating_running', divisor: 1, flag: true },
+  { field: H.dhwRunning, name: 'dhw_running', divisor: 1, flag: true },
+  { field: H.defrosting, name: 'defrosting', divisor: 1, flag: true },
+]
+const ROOM_FIELDS: readonly FieldDef[] = [
+  { field: R.currentTempC100, name: 'temperature_c', divisor: 100 },
+  { field: R.targetTempC100, name: 'target_temp_c', divisor: 100 },
+]
+const RADIATOR_FIELDS: readonly FieldDef[] = [
+  { field: 0, name: 'flow_temp_c', divisor: 100 },
+  { field: 1, name: 'return_temp_c', divisor: 100 },
+]
+
+/** Line protocol tag value: commas, equals signs and spaces escaped; no backslashes or line breaks. */
+const escapeTag = (v: string) => v.replace(/[\r\n]+/g, ' ').replace(/\\/g, '/').replace(/([,= ])/g, '\\$1')
+
+/** One record as a line of line protocol at unix second `ts`, or null when it holds no reading. */
+export function lineFor(kind: SeriesKind, id: number, name: string | null, ts: number, row: (number | null)[]): string | null {
+  let head: string
+  let defs: readonly FieldDef[]
+  const nameTag = (key: string) => (name && name.trim() ? `,${key}=${escapeTag(name.trim())}` : '')
+  if (kind === KIND_HOME) {
+    head = MEASUREMENT_HOME
+    defs = HOME_FIELDS
+  } else if (kind === KIND_ROOM) {
+    head = `${MEASUREMENT_ROOM}${nameTag('room')},room_id=${id}`
+    defs = ROOM_FIELDS
+  } else {
+    head = `${MEASUREMENT_RADIATOR}${nameTag('radiator')},radiator_id=${id}`
+    defs = RADIATOR_FIELDS
+  }
+  const fields: string[] = []
+  for (const d of defs) {
+    const v = row[d.field]
+    if (v === null || v === undefined) continue
+    fields.push(d.flag ? `${d.name}=${v ? 1 : 0}i` : `${d.name}=${v / d.divisor}`)
+  }
+  return fields.length ? `${head} ${fields.join(',')} ${ts}` : null
+}
+
+export function validInfluxDb(c: InfluxDbSettings): boolean {
+  return /^https?:\/\/[^\s]+$/.test(c.url) && c.bucket.trim() !== '' && !/[\r\n]/.test(c.bucket + c.org)
+}
+
+export interface InfluxDbResult {
+  success: boolean
+  http_status: number
+  response: string
+}
+
+export interface InfluxDbSources {
+  history: HistoryStore
+  /** The history logger's newest written sample (HistoryLogger.flushedUntil). */
+  flushedUntil(): number
+  /** The history interval today's files are written at. */
+  interval(): number
+  /** A room's or radiator's current name, for its tag. */
+  name(kind: SeriesKind, id: number): string | null
+  home(): HomeLive
+}
+
+type Outcome = 'ok' | 'rejected' | 'failed'
+
+export class InfluxDbExporter {
+  #config: InfluxDbSettings = { ...DEFAULT_INFLUXDB }
+  #cursor = 0
+  #cursorSavedAt = 0
+  #queue: { ts: number; lines: string[] }[] = []
+  #queuedLines = 0
+  /** Read the files from the cursor before draining the queue. */
+  #catchUp = true
+  #timer: NodeJS.Timeout | undefined
+  #wake: NodeJS.Timeout | undefined
+  #pumping: Promise<void> | null = null
+  #generation = 0
+  #backoffMs = 0
+  #retryAt = 0
+  #testing = false
+  #status = {
+    lastSuccess: 0,
+    lastError: null as (InfluxDbResult & { time: number }) | null,
+    writesOk: 0,
+    writesFailed: 0,
+    pointsWritten: 0,
+    /** Points InfluxDB refused as malformed (HTTP 400/422); skipped, not retried. */
+    rejected: 0,
+    /** Queue overflows; the points were then read back from the files. */
+    overflows: 0,
+  }
+
+  constructor(
+    private store: ConfigStore,
+    private sources: InfluxDbSources,
+    private fetchImpl: typeof fetch = fetch,
+  ) {}
+
+  async load(): Promise<void> {
+    const s = await this.store.getSettings<InfluxDbSettings>('influxdb')
+    if (s) this.#config = { ...DEFAULT_INFLUXDB, ...s }
+    const c = await this.store.getSettings<InfluxDbCursor>('influxdb-cursor')
+    if (c && Number.isFinite(c.exportedUntil)) this.#cursor = c.exportedUntil
+  }
+
+  get exportedUntil(): number {
+    return this.#cursor
+  }
+
+  /** The configuration without the token. */
+  configJson(): Record<string, unknown> {
+    const c = this.#config
+    return { enabled: c.enabled, url: c.url, org: c.org, bucket: c.bucket, token_set: c.token !== '' }
+  }
+
+  /** Absent fields are kept; an empty token keeps the stored one and clearToken removes it. Returns false if invalid. */
+  async update(patch: Partial<InfluxDbSettings>, clearToken = false): Promise<boolean> {
+    const next = { ...this.#config }
+    if (patch.url !== undefined) next.url = patch.url.trim()
+    if (patch.org !== undefined) next.org = patch.org.trim()
+    if (patch.bucket !== undefined) next.bucket = patch.bucket.trim()
+    if (patch.token) next.token = patch.token
+    if (clearToken) next.token = ''
+    if (patch.enabled !== undefined) next.enabled = patch.enabled
+    if (!validInfluxDb(next)) return false
+    this.#config = next
+    await this.store.putSettings('influxdb', next)
+    // The first time on, the export starts from now; older days are a backfill.
+    if (next.enabled && this.#cursor === 0 && clockIsSet()) await this.#saveCursor(nowUnix())
+    this.#apply()
+    return true
+  }
+
+  statusJson(): Record<string, unknown> {
+    const s = this.#status
+    return {
+      exported_until: this.#cursor || null,
+      catching_up: this.#active() && this.#catchUp,
+      queued: this.#queuedLines,
+      last_success: s.lastSuccess || null,
+      last_error: s.lastError,
+      writes_ok: s.writesOk,
+      writes_failed: s.writesFailed,
+      points_written: s.pointsWritten,
+      rejected: s.rejected,
+      overflows: s.overflows,
+      measurements: [MEASUREMENT_HOME, MEASUREMENT_ROOM, MEASUREMENT_RADIATOR],
+    }
+  }
+
+  start(): void {
+    this.#apply()
+  }
+
+  async stop(): Promise<void> {
+    this.#halt()
+    await this.#pumping
+    if (this.#cursor) await this.#saveCursor(this.#cursor)
+  }
+
+  #halt(): void {
+    this.#generation++
+    clearInterval(this.#timer)
+    clearTimeout(this.#wake)
+    this.#timer = this.#wake = undefined
+  }
+
+  #active(): boolean {
+    const c = this.#config
+    return c.enabled && c.url !== '' && c.bucket !== ''
+  }
+
+  #apply(): void {
+    this.#halt()
+    // Whatever was queued is read back from the files.
+    this.#queue = []
+    this.#queuedLines = 0
+    this.#catchUp = true
+    this.#backoffMs = 0
+    this.#retryAt = 0
+    if (!this.#active()) return
+    if (this.#cursor === 0 && clockIsSet()) this.#cursor = nowUnix()
+    this.#timer = setInterval(() => this.kick(), PUMP_MS)
+    log.info('influxdb', `Writing history to ${this.#config.url}, bucket ${this.#config.bucket}`)
+    this.kick()
+  }
+
+  /** HistoryLogger.onRecord: queue a tick's records. */
+  record(now: number, records: SampledRecord[]): void {
+    if (!this.#active()) return
+    const lines: string[] = []
+    for (const r of records) {
+      const line = lineFor(r.kind, r.id, r.kind === KIND_HOME ? null : this.sources.name(r.kind, r.id), now, r.row)
+      if (line) lines.push(line)
+    }
+    if (!lines.length) return
+    this.#queue.push({ ts: now, lines })
+    this.#queuedLines += lines.length
+    if (this.#queuedLines > QUEUE_MAX_LINES) {
+      this.#queue = []
+      this.#queuedLines = 0
+      this.#catchUp = true
+      this.#status.overflows++
+      log.warn('influxdb', 'Write queue overflowed; the backlog will be read from the history files')
+    }
+  }
+
+  /**
+   * POST /api/influxdb/backfill: write the history again from the start of
+   * `from` (a local date; the earliest day recorded when absent). The cursor
+   * only ever moves back here, so nothing after it is skipped.
+   */
+  async backfill(from?: string): Promise<{ ok: true; from: string | null } | { ok: false; reason: string }> {
+    if (!this.#active()) return { ok: false, reason: 'The InfluxDB export is not enabled' }
+    if (from !== undefined && !isValidDate(from)) return { ok: false, reason: 'The date must be YYYY-MM-DD' }
+    const start = from ?? (await this.#datesWithData())[0]
+    if (!start) return { ok: true, from: null }
+    const cursor = dayStart(start) - 1
+    if (cursor < this.#cursor) await this.#saveCursor(cursor)
+    this.#catchUp = true
+    this.#retryAt = 0
+    log.info('influxdb', `Backfilling from ${start}`)
+    this.kick()
+    return { ok: true, from: start }
+  }
+
+  /** Run the writer now unless it is running or backing off. Resolves when this run is done. */
+  kick(): Promise<void> {
+    if (this.#pumping) return this.#pumping
+    if (!this.#active() || Date.now() < this.#retryAt) return Promise.resolve()
+    const generation = this.#generation
+    this.#pumping = (async () => {
+      try {
+        for (;;) {
+          if (generation !== this.#generation) return
+          const step = await this.#step(generation)
+          if (step === 'more') continue
+          if (step === 'failed') {
+            this.#backoffMs = this.#backoffMs ? Math.min(this.#backoffMs * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS
+            this.#retryAt = Date.now() + this.#backoffMs
+            clearTimeout(this.#wake)
+            this.#wake = setTimeout(() => void this.kick(), this.#backoffMs)
+          } else {
+            this.#backoffMs = 0
+          }
+          return
+        }
+      } catch (e) {
+        log.warn('influxdb', `Export failed: ${(e as Error).message}`)
+      } finally {
+        this.#pumping = null
+      }
+    })()
+    return this.#pumping
+  }
+
+  async #step(generation: number): Promise<'more' | 'idle' | 'wait' | 'failed'> {
+    const fileEnd = this.sources.flushedUntil()
+    const head = this.#queue[0]?.ts
+    const gap = head !== undefined && head - this.#cursor > 2 * this.sources.interval()
+    if (this.#catchUp || gap) {
+      // The files must hold everything before the queue's first record. They do
+      // once that record has been flushed (within a minute).
+      if (head === undefined ? fileEnd === 0 : fileEnd < head) return 'wait'
+      const target = head === undefined ? fileEnd : head - 1
+      if (target > this.#cursor) return (await this.#fillOneDay(target, generation)) ? 'more' : 'failed'
+      this.#catchUp = false
+    }
+
+    while (this.#queue.length && this.#queue[0].ts <= this.#cursor) this.#dequeue()
+    if (!this.#queue.length) return 'idle'
+    let n = 0
+    let lines: string[] = []
+    while (n < this.#queue.length && (lines.length === 0 || lines.length + this.#queue[n].lines.length <= BATCH_LINES)) {
+      lines = lines.concat(this.#queue[n].lines)
+      n++
+    }
+    const last = this.#queue[n - 1].ts
+    if ((await this.#write(lines)) === 'failed') return 'failed'
+    if (generation !== this.#generation) return 'idle'
+    // The queue may have been dropped meanwhile; only take what was sent.
+    while (this.#queue.length && this.#queue[0].ts <= last) this.#dequeue()
+    if (last > this.#cursor) {
+      this.#cursor = last
+      if (Date.now() - this.#cursorSavedAt >= CURSOR_SAVE_MS) await this.#saveCursor(last)
+    }
+    return this.#queue.length ? 'more' : 'idle'
+  }
+
+  #dequeue(): void {
+    const e = this.#queue.shift()
+    if (e) this.#queuedLines -= e.lines.length
+  }
+
+  /** Every local date with a history file of any series, ascending. */
+  async #datesWithData(): Promise<string[]> {
+    const h = this.sources.history
+    const all = new Set(await h.listDates(KIND_HOME, 0))
+    for (const kind of [KIND_ROOM, KIND_RADIATOR] as const) {
+      for (const id of await h.listIds(kind)) for (const d of await h.listDates(kind, id)) all.add(d)
+    }
+    return [...all].sort()
+  }
+
+  /** Write the files' samples after the cursor, up to `target` or the end of the first day with any. */
+  async #fillOneDay(target: number, generation: number): Promise<boolean> {
+    const from = this.#cursor + 1
+    const date = (await this.#datesWithData()).find(d => d >= localDate(from))
+    if (!date || date > localDate(target)) {
+      await this.#saveCursor(target)
+      return true
+    }
+    const upTo = Math.min(target, dayStart(addDays(date, 1)) - 1)
+    const h = this.sources.history
+    const series: [SeriesKind, number][] = [[KIND_HOME, 0]]
+    for (const kind of [KIND_ROOM, KIND_RADIATOR] as const) for (const id of await h.listIds(kind)) series.push([kind, id])
+    for (const [kind, id] of series) {
+      const day = await h.readDay(kind, id, date)
+      if (!day) continue
+      const name = kind === KIND_HOME ? null : this.sources.name(kind, id)
+      let lines: string[] = []
+      for (let i = 0; i < day.rows.length; i++) {
+        const ts = day.baseTs + i * day.interval
+        if (ts < from || ts > upTo) continue
+        const line = lineFor(kind, id, name, ts, day.rows[i])
+        if (!line) continue
+        lines.push(line)
+        if (lines.length >= BATCH_LINES) {
+          if ((await this.#write(lines)) === 'failed') return false
+          if (generation !== this.#generation) return true
+          lines = []
+        }
+      }
+      if (lines.length && (await this.#write(lines)) === 'failed') return false
+      if (generation !== this.#generation) return true
+    }
+    await this.#saveCursor(upTo)
+    return true
+  }
+
+  async #saveCursor(ts: number): Promise<void> {
+    this.#cursor = ts
+    this.#cursorSavedAt = Date.now()
+    try {
+      await this.store.putSettings('influxdb-cursor', { exportedUntil: ts } satisfies InfluxDbCursor)
+    } catch (e) {
+      log.warn('influxdb', `Could not save the export position: ${(e as Error).message}`)
+    }
+  }
+
+  async #write(lines: string[]): Promise<Outcome> {
+    const result = await this.#post(lines)
+    const now = nowUnix()
+    if (result.success) {
+      this.#status.writesOk++
+      this.#status.pointsWritten += lines.length
+      this.#status.lastSuccess = now
+      return 'ok'
+    }
+    this.#status.writesFailed++
+    this.#status.lastError = { time: now, ...result }
+    // Malformed data is refused for good; retrying it would stop the export.
+    if (result.http_status === 400 || result.http_status === 422) {
+      this.#status.rejected += lines.length
+      log.warn('influxdb', `InfluxDB refused ${lines.length} points (HTTP ${result.http_status}): ${result.response}`)
+      return 'rejected'
+    }
+    // The token is never logged.
+    log.warn('influxdb', `Write failed (HTTP ${result.http_status}): ${result.response}`)
+    return 'failed'
+  }
+
+  async #post(lines: string[]): Promise<InfluxDbResult> {
+    const c = this.#config
+    const params = new URLSearchParams({ bucket: c.bucket, precision: 's' })
+    if (c.org) params.set('org', c.org)
+    const headers: Record<string, string> = { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Encoding': 'gzip' }
+    if (c.token) headers.Authorization = `Token ${c.token}`
+    try {
+      const res = await this.fetchImpl(`${c.url.replace(/\/+$/, '')}/api/v2/write?${params}`, {
+        method: 'POST',
+        headers,
+        body: gzipSync(lines.join('\n')),
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      })
+      const text = (await res.text()).slice(0, RESPONSE_MAX)
+      return { success: res.status === 204 || res.status === 200, http_status: res.status, response: text }
+    } catch (e) {
+      return { success: false, http_status: 0, response: (e as Error).message.slice(0, RESPONSE_MAX) }
+    }
+  }
+
+  /**
+   * POST /api/influxdb/test: write the home's current readings once, even while
+   * disabled, so the settings can be checked first. `sent` false means nothing was sent.
+   */
+  async test(): Promise<{ sent: boolean; result: InfluxDbResult }> {
+    const fail = (response: string) => ({ sent: false, result: { success: false, http_status: 0, response } })
+    if (this.#testing) return fail('A test is already in progress')
+    if (!clockIsSet()) return fail('The clock has not been set yet')
+    const ts = nowUnix()
+    const line = lineFor(KIND_HOME, 0, null, ts, homeRow(this.sources.home()))
+    if (!line) return fail('There are no readings to send')
+    this.#testing = true
+    try {
+      const result = await this.#post([line])
+      if (result.success) this.#status.lastSuccess = ts
+      else this.#status.lastError = { time: ts, ...result }
+      return { sent: true, result }
+    } finally {
+      this.#testing = false
+    }
+  }
+}

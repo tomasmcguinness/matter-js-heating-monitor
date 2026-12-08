@@ -2,7 +2,7 @@
 //
 // Layout under <dataDir>:
 //   config/nodes.json, rooms.json, radiators.json, home.json   (was NVS blobs)
-//   config/settings-<mqtt|emoncms|time>.json                    (was NVS namespaces)
+//   config/settings-<mqtt|emoncms|time|myheatpump|influxdb|influxdb-cursor>.json (was NVS namespaces)
 //   history/home/<YYYY-MM-DD>.ndjson                            (was /sdcard/home-<date>)
 //   history/room-<id>/<YYYY-MM-DD>.ndjson                       (was /sdcard/room-<id>/<date>)
 //   history/rad-<id>/<YYYY-MM-DD>.ndjson                        (was /sdcard/rad-<id>/<date>)
