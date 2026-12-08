@@ -8,6 +8,7 @@ import type { HeatingConfig } from '../src/config.js'
 import { Monitor } from '../src/monitor.js'
 import { buildServer } from '../src/api/http.js'
 import { H, KIND_HOME, fieldCount } from '../src/storage/index.js'
+import { sunTimes } from '../src/domain/sun.js'
 import { at, freezeAt, tmpDir } from './helpers.js'
 
 let app: FastifyInstance | undefined
@@ -146,6 +147,26 @@ describe('REST API', () => {
     r = await app.inject({ method: 'POST', url: '/api/influxdb/backfill', ...json({}) })
     expect([r.statusCode, r.body]).toEqual([409, 'The InfluxDB export is not enabled'])
     expect((await app.inject({ url: '/api/influxdb/status' })).json()).toMatchObject({ exported_until: null, catching_up: false })
+    const weatherBad = 'The latitude must be between -90 and 90 and the longitude between -180 and 180, and both are needed to switch weather on.'
+    r = await app.inject({ method: 'PUT', url: '/api/weather/config', ...json({ enabled: true }) })
+    expect([r.statusCode, r.body]).toEqual([400, weatherBad])
+    r = await app.inject({ method: 'PUT', url: '/api/weather/config', ...json({ latitude: '51.5' }) })
+    expect([r.statusCode, r.body]).toEqual([400, weatherBad])
+    r = await app.inject({ method: 'PUT', url: '/api/weather/config', ...json({ latitude: 51.5, longitude: -0.12 }) })
+    expect(r.json()).toEqual({ enabled: false, latitude: 51.5, longitude: -0.12 })
+    r = await app.inject({ method: 'POST', url: '/api/weather/backfill' })
+    expect([r.statusCode, r.body]).toEqual([409, 'Weather is not enabled'])
+    expect((await app.inject({ url: '/api/weather' })).json()).toMatchObject({ enabled: false, time: null, location: { latitude: 51.5, longitude: -0.12 } })
+    // With a location saved, a home day carries its sunrise and sunset for the charts.
+    const june = sunTimes('2026-06-21', 51.5, -0.12)
+    expect((await app.inject({ url: '/api/history?date=2026-06-21' })).json().sun).toEqual({
+      sunrise: june.sunrise,
+      sunset: june.sunset,
+      daylight_s: june.daylightS,
+      day_start: at('2026-06-21'),
+      day_end: at('2026-06-22'),
+    })
+    expect((await app.inject({ url: '/api/history?date=2026-02-30' })).json()).toEqual({ error: 'bad or missing date' })
     r = await app.inject({ method: 'PUT', url: '/api/time/config', ...json({ zone: 'Mars/Olympus_Mons' }) })
     expect(r.statusCode).toBe(400)
     r = await app.inject({ method: 'PUT', url: '/api/time/config', ...json({ zone: 'Europe/Paris' }) })
@@ -165,6 +186,8 @@ describe('REST API', () => {
     const r = await app.inject({ url: '/api/history/nope' })
     expect([r.statusCode, r.json()]).toEqual([404, { error: 'unknown history resource' }])
     expect((await app.inject({ url: '/api/history/dates' })).json()).toEqual({ storage: 'ok', dates: [] })
+    expect((await app.inject({ url: '/api/history/weather/dates' })).json()).toEqual({ storage: 'ok', dates: [] })
+    expect((await app.inject({ url: '/api/history/weather?date=2026-01-15' })).json()).toEqual({ storage: 'ok', points: [], reason: 'no data for that day' })
   })
 })
 

@@ -159,6 +159,16 @@ export interface InfluxDbSettings {
 /** How far the InfluxDB export has got: every sample at or before `exportedUntil` has been written. */
 export interface InfluxDbCursor {
   exportedUntil: number
+  /** The same for the weather series, which arrives late and is backfilled on its own. */
+  weatherExportedUntil?: number
+}
+
+/** Weather from Open-Meteo (no firmware counterpart). */
+export interface WeatherSettings {
+  enabled: boolean
+  /** Degrees; null until set. */
+  latitude: number | null
+  longitude: number | null
 }
 
 export interface TimeSettings {
@@ -166,7 +176,7 @@ export interface TimeSettings {
   ntp_server: string
 }
 
-export type SettingsKind = 'mqtt' | 'emoncms' | 'time' | 'myheatpump' | 'influxdb' | 'influxdb-cursor'
+export type SettingsKind = 'mqtt' | 'emoncms' | 'time' | 'myheatpump' | 'influxdb' | 'influxdb-cursor' | 'weather'
 
 export interface ConfigStore {
   getNodes(): Promise<NodesData | null>
@@ -187,7 +197,9 @@ export interface ConfigStore {
 export const KIND_HOME = 5
 export const KIND_ROOM = 6
 export const KIND_RADIATOR = 7
-export type SeriesKind = typeof KIND_HOME | typeof KIND_ROOM | typeof KIND_RADIATOR
+/** Weather and sun position from Open-Meteo (no firmware counterpart); id 0. */
+export const KIND_WEATHER = 8
+export type SeriesKind = typeof KIND_HOME | typeof KIND_ROOM | typeof KIND_RADIATOR | typeof KIND_WEATHER
 
 /** One series' day: the slot grid and its rows. Slot i is at baseTs + i * interval. */
 export interface SeriesDay {
@@ -383,6 +395,24 @@ export const FIELDS: Record<SeriesKind, readonly string[]> = {
   ],
   [KIND_ROOM]: ['currentTempC100', 'reserved0', 'targetTempC100', 'reserved2'],
   [KIND_RADIATOR]: ['flowTempC100', 'returnTempC100', 'reserved0', 'reserved1'],
+  [KIND_WEATHER]: [
+    'tempC100',
+    'humidityC100',
+    'windSpeedDms',
+    'windGustDms',
+    'windDirDeg',
+    'cloudCoverPct',
+    'shortwaveWm2',
+    'directWm2',
+    'diffuseWm2',
+    'precipDmm',
+    'pressureDhPa',
+    'sunElevationC100',
+    'sunAzimuthC100',
+    'isDay',
+    'reserved0',
+    'reserved1',
+  ],
 }
 
 /** rec_home_t field positions. */
@@ -403,6 +433,30 @@ export const H = {
   defrosting: 14,
 } as const
 
+/** Weather record field positions. Radiation is the mean, and precipitation the sum, over the slot before the time. */
+export const W = {
+  tempC100: 0,
+  humidityC100: 1,
+  /** 0.1 m/s at 10 m. */
+  windSpeedDms: 2,
+  windGustDms: 3,
+  /** Degrees, where the wind comes from. */
+  windDirDeg: 4,
+  cloudCoverPct: 5,
+  /** Global horizontal irradiance, W/m2. */
+  shortwaveWm2: 6,
+  directWm2: 7,
+  diffuseWm2: 8,
+  /** 0.1 mm over the slot. */
+  precipDmm: 9,
+  /** Mean sea level pressure, 0.1 hPa. */
+  pressureDhPa: 10,
+  /** Worked out locally (domain/sun.ts). */
+  sunElevationC100: 11,
+  sunAzimuthC100: 12,
+  isDay: 13,
+} as const
+
 /** rec_room_t field positions. */
 export const R = {
   currentTempC100: 0,
@@ -416,6 +470,7 @@ export const UNSIGNED_MASK: Record<SeriesKind, number> = {
   [KIND_HOME]: 0x0610,
   [KIND_ROOM]: 0,
   [KIND_RADIATOR]: 0,
+  [KIND_WEATHER]: 0x0234,
 }
 
 export const nullRow = (kind: SeriesKind): null[] => new Array(fieldCount(kind)).fill(null)

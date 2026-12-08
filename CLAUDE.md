@@ -2,7 +2,7 @@
 
 ## Project: Heating Monitor on matter.js
 
-This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32-heating-monitor`). It is a Matter controller that subscribes to temperature and humidity sensors, a heat meter, an electricity meter, a heat pump and a commodity price source. It works out radiator and UFH manifold output, room heat loss and COP, records history, time at target and a heat balance, and serves the firmware's React UI, MQTT (Home Assistant discovery), emoncms and MyHeatPump uploads, an InfluxDB history export (this port only; `services/influxdb.ts`) and an MCP server. See README.md for how to run it.
+This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32-heating-monitor`). It is a Matter controller that subscribes to temperature and humidity sensors, a heat meter, an electricity meter, a heat pump and a commodity price source. It works out radiator and UFH manifold output, room heat loss and COP, records history, time at target and a heat balance, and serves the firmware's React UI, MQTT (Home Assistant discovery), emoncms and MyHeatPump uploads, an InfluxDB history export and Open-Meteo weather with the sun's position (this port only; `services/influxdb.ts`, `services/weather.ts`, `domain/sun.ts`) and an MCP server. See README.md for how to run it.
 
 **Parity with the firmware is the goal.** REST paths, status codes, error texts, JSON shapes, units, WebSocket channels and algorithms match the firmware, so the shared React UI works against either. When changing behaviour, decide whether the firmware should change too. Deliberate differences are listed in the README under "Differences from the firmware"; add to that list rather than diverging silently.
 

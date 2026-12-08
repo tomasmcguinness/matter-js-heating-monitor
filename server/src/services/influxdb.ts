@@ -8,6 +8,8 @@
 //   heating_home                                   heat_output_w, electrical_input_w, flow_temp_c, ...
 //   heating_room,room=<name>,room_id=<id>          temperature_c, target_temp_c
 //   heating_radiator,radiator=<name>,radiator_id=<id>  flow_temp_c, return_temp_c
+//   heating_weather                                temperature_c, wind_speed_ms, solar_radiation_wm2, ... (Open-Meteo)
+//   heating_sun                                    sunrise, sunset, daylight_s: one point per local day, at its midnight
 //
 // A missing reading is left out of its line, and a record with no reading at
 // all is not sent. Flags (heating, hot water, defrost) are integers 0/1 so they
@@ -20,6 +22,10 @@
 // turned off, or a backfill, which only moves the cursor back -- is read from
 // the history day files, one local day at a time, before the queue is drained.
 // Writing a point again overwrites it, so a re-sent stretch does no harm.
+//
+// The weather series has a cursor of its own and is only ever read from its
+// files: its samples carry the weather model's times, which can be behind the
+// history's, and a weather backfill writes days long behind both cursors.
 
 import { gzipSync } from 'node:zlib'
 import {
@@ -27,6 +33,7 @@ import {
   KIND_HOME,
   KIND_RADIATOR,
   KIND_ROOM,
+  KIND_WEATHER,
   R,
   type ConfigStore,
   type HistoryStore,
@@ -36,6 +43,8 @@ import {
 } from '../storage/index.js'
 import type { HomeLive } from '../domain/home.js'
 import { homeRow, type SampledRecord } from '../domain/history.js'
+import { WEATHER_FIELDS } from '../domain/weather.js'
+import { sunTimes, type SunTimes } from '../domain/sun.js'
 import { addDays, clockIsSet, dayStart, isValidDate, localDate, nowUnix } from '../util/time.js'
 import { log } from '../util/log.js'
 
@@ -60,6 +69,8 @@ const RESPONSE_MAX = 200
 export const MEASUREMENT_HOME = 'heating_home'
 export const MEASUREMENT_ROOM = 'heating_room'
 export const MEASUREMENT_RADIATOR = 'heating_radiator'
+export const MEASUREMENT_WEATHER = 'heating_weather'
+export const MEASUREMENT_SUN = 'heating_sun'
 
 interface FieldDef {
   /** Position in the history record. */
@@ -111,9 +122,12 @@ export function lineFor(kind: SeriesKind, id: number, name: string | null, ts: n
   } else if (kind === KIND_ROOM) {
     head = `${MEASUREMENT_ROOM}${nameTag('room')},room_id=${id}`
     defs = ROOM_FIELDS
-  } else {
+  } else if (kind === KIND_RADIATOR) {
     head = `${MEASUREMENT_RADIATOR}${nameTag('radiator')},radiator_id=${id}`
     defs = RADIATOR_FIELDS
+  } else {
+    head = MEASUREMENT_WEATHER
+    defs = WEATHER_FIELDS
   }
   const fields: string[] = []
   for (const d of defs) {
@@ -122,6 +136,14 @@ export function lineFor(kind: SeriesKind, id: number, name: string | null, ts: n
     fields.push(d.flag ? `${d.name}=${v ? 1 : 0}i` : `${d.name}=${v / d.divisor}`)
   }
   return fields.length ? `${head} ${fields.join(',')} ${ts}` : null
+}
+
+/** A local day's sunrise and sunset, at its midnight. */
+export function sunLineFor(dayStartTs: number, t: SunTimes): string {
+  const fields = [`daylight_s=${t.daylightS}i`]
+  if (t.sunrise !== null) fields.unshift(`sunrise=${t.sunrise}i`)
+  if (t.sunset !== null) fields.push(`sunset=${t.sunset}i`)
+  return `${MEASUREMENT_SUN} ${fields.join(',')} ${dayStartTs}`
 }
 
 export function validInfluxDb(c: InfluxDbSettings): boolean {
@@ -143,6 +165,8 @@ export interface InfluxDbSources {
   /** A room's or radiator's current name, for its tag. */
   name(kind: SeriesKind, id: number): string | null
   home(): HomeLive
+  /** The weather location, for the sun's daily times. */
+  weatherLocation(): { latitude: number; longitude: number } | null
 }
 
 type Outcome = 'ok' | 'rejected' | 'failed'
@@ -150,6 +174,9 @@ type Outcome = 'ok' | 'rejected' | 'failed'
 export class InfluxDbExporter {
   #config: InfluxDbSettings = { ...DEFAULT_INFLUXDB }
   #cursor = 0
+  #weatherCursor = 0
+  /** Weather files may hold samples after the weather cursor. */
+  #weatherDirty = true
   #cursorSavedAt = 0
   #queue: { ts: number; lines: string[] }[] = []
   #queuedLines = 0
@@ -185,10 +212,15 @@ export class InfluxDbExporter {
     if (s) this.#config = { ...DEFAULT_INFLUXDB, ...s }
     const c = await this.store.getSettings<InfluxDbCursor>('influxdb-cursor')
     if (c && Number.isFinite(c.exportedUntil)) this.#cursor = c.exportedUntil
+    if (c && Number.isFinite(c.weatherExportedUntil)) this.#weatherCursor = c.weatherExportedUntil!
   }
 
   get exportedUntil(): number {
     return this.#cursor
+  }
+
+  get weatherExportedUntil(): number {
+    return this.#weatherCursor
   }
 
   /** The configuration without the token. */
@@ -210,7 +242,10 @@ export class InfluxDbExporter {
     this.#config = next
     await this.store.putSettings('influxdb', next)
     // The first time on, the export starts from now; older days are a backfill.
-    if (next.enabled && this.#cursor === 0 && clockIsSet()) await this.#saveCursor(nowUnix())
+    if (next.enabled && this.#cursor === 0 && clockIsSet()) {
+      if (this.#weatherCursor === 0) this.#weatherCursor = nowUnix()
+      await this.#saveCursor(nowUnix())
+    }
     this.#apply()
     return true
   }
@@ -219,6 +254,7 @@ export class InfluxDbExporter {
     const s = this.#status
     return {
       exported_until: this.#cursor || null,
+      weather_exported_until: this.#weatherCursor || null,
       catching_up: this.#active() && this.#catchUp,
       queued: this.#queuedLines,
       last_success: s.lastSuccess || null,
@@ -228,7 +264,7 @@ export class InfluxDbExporter {
       points_written: s.pointsWritten,
       rejected: s.rejected,
       overflows: s.overflows,
-      measurements: [MEASUREMENT_HOME, MEASUREMENT_ROOM, MEASUREMENT_RADIATOR],
+      measurements: [MEASUREMENT_HOME, MEASUREMENT_ROOM, MEASUREMENT_RADIATOR, MEASUREMENT_WEATHER, MEASUREMENT_SUN],
     }
   }
 
@@ -260,10 +296,12 @@ export class InfluxDbExporter {
     this.#queue = []
     this.#queuedLines = 0
     this.#catchUp = true
+    this.#weatherDirty = true
     this.#backoffMs = 0
     this.#retryAt = 0
     if (!this.#active()) return
     if (this.#cursor === 0 && clockIsSet()) this.#cursor = nowUnix()
+    if (this.#weatherCursor === 0 && clockIsSet()) this.#weatherCursor = nowUnix()
     this.#timer = setInterval(() => this.kick(), PUMP_MS)
     log.info('influxdb', `Writing history to ${this.#config.url}, bucket ${this.#config.bucket}`)
     this.kick()
@@ -300,12 +338,32 @@ export class InfluxDbExporter {
     const start = from ?? (await this.#datesWithData())[0]
     if (!start) return { ok: true, from: null }
     const cursor = dayStart(start) - 1
+    if (cursor < this.#weatherCursor) this.#weatherCursor = cursor
     if (cursor < this.#cursor) await this.#saveCursor(cursor)
+    else await this.#saveCursor(this.#cursor)
     this.#catchUp = true
+    this.#weatherDirty = true
     this.#retryAt = 0
     log.info('influxdb', `Backfilling from ${start}`)
     this.kick()
     return { ok: true, from: start }
+  }
+
+  /** The weather service appended samples. */
+  kickWeather(): Promise<void> {
+    this.#weatherDirty = true
+    return this.kick()
+  }
+
+  /** The weather service wrote whole days from `date`: send them, moving only the weather cursor back. */
+  async rewindWeather(date: string): Promise<void> {
+    if (!isValidDate(date)) return
+    const cursor = dayStart(date) - 1
+    if (cursor < this.#weatherCursor) {
+      this.#weatherCursor = cursor
+      if (this.#cursor) await this.#saveCursor(this.#cursor)
+    }
+    await this.kickWeather()
   }
 
   /** Run the writer now unless it is running or backing off. Resolves when this run is done. */
@@ -317,7 +375,14 @@ export class InfluxDbExporter {
       try {
         for (;;) {
           if (generation !== this.#generation) return
-          const step = await this.#step(generation)
+          let step: 'more' | 'idle' | 'wait' | 'failed'
+          if (this.#weatherDirty) {
+            this.#weatherDirty = false
+            if (!(await this.#fillWeather(generation))) this.#weatherDirty = true
+            step = this.#weatherDirty ? 'failed' : 'more'
+          } else {
+            step = await this.#step(generation)
+          }
           if (step === 'more') continue
           if (step === 'failed') {
             this.#backoffMs = this.#backoffMs ? Math.min(this.#backoffMs * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS
@@ -333,6 +398,8 @@ export class InfluxDbExporter {
         log.warn('influxdb', `Export failed: ${(e as Error).message}`)
       } finally {
         this.#pumping = null
+        // Weather that arrived while this run was finishing.
+        if (this.#weatherDirty && generation === this.#generation) setImmediate(() => void this.kick())
       }
     })()
     return this.#pumping
@@ -422,11 +489,43 @@ export class InfluxDbExporter {
     return true
   }
 
+  /** Write the weather files' samples after the weather cursor, with each new day's sun times. */
+  async #fillWeather(generation: number): Promise<boolean> {
+    const h = this.sources.history
+    const from = this.#weatherCursor + 1
+    const dates = (await h.listDates(KIND_WEATHER, 0)).filter(d => d >= localDate(from))
+    const loc = this.sources.weatherLocation()
+    for (const date of dates) {
+      const day = await h.readDay(KIND_WEATHER, 0, date)
+      if (!day) continue
+      const lines: string[] = []
+      const start = dayStart(date)
+      if (loc && start >= from) lines.push(sunLineFor(start, sunTimes(date, loc.latitude, loc.longitude)))
+      let last = 0
+      for (let i = 0; i < day.rows.length; i++) {
+        const ts = day.baseTs + i * day.interval
+        if (ts < from) continue
+        const line = lineFor(KIND_WEATHER, 0, null, ts, day.rows[i])
+        if (!line) continue
+        lines.push(line)
+        last = ts
+      }
+      for (let i = 0; i < lines.length; i += BATCH_LINES) {
+        if ((await this.#write(lines.slice(i, i + BATCH_LINES))) === 'failed') return false
+        if (generation !== this.#generation) return true
+      }
+      if (last > this.#weatherCursor) this.#weatherCursor = last
+    }
+    if (dates.length) await this.#saveCursor(this.#cursor)
+    return true
+  }
+
   async #saveCursor(ts: number): Promise<void> {
     this.#cursor = ts
     this.#cursorSavedAt = Date.now()
     try {
-      await this.store.putSettings('influxdb-cursor', { exportedUntil: ts } satisfies InfluxDbCursor)
+      const cursor: InfluxDbCursor = { exportedUntil: ts, weatherExportedUntil: this.#weatherCursor }
+      await this.store.putSettings('influxdb-cursor', cursor)
     } catch (e) {
       log.warn('influxdb', `Could not save the export position: ${(e as Error).message}`)
     }

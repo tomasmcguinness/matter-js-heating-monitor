@@ -21,9 +21,13 @@ import {
   MODE_BAR_PX,
   MODE_COLOURS,
   MODE_LABELS,
+  STRIP_MODES,
+  SUN_BAR_PX,
+  SUN_GAP_PX,
   Y_AXIS_PX,
   Y_LABEL_PX,
   drawModes,
+  rowPx,
 } from "./modeStrip";
 
 // The home's history as one continuous timeline, full screen. It opens on the last 24 hours with a
@@ -47,8 +51,8 @@ const MAX_DAYS_BACK = 400;
 const REFRESH_MS = 60_000;
 // Room under the plot for uPlot's legend row.
 const LEGEND_PX = 30;
-// The strip of heat pump modes under the plot, with room for a defrost row.
-const STRIP_PX = MODE_BAR_PX + 2 * MODE_BAR_MARGIN_PX + DEFROST_GAP_PX + DEFROST_BAR_PX;
+// The strip of heat pump modes under the plot, with room for a defrost row and a daylight row.
+const STRIP_PX = MODE_BAR_PX + 2 * MODE_BAR_MARGIN_PX + DEFROST_GAP_PX + DEFROST_BAR_PX + SUN_GAP_PX + SUN_BAR_PX;
 const STORAGE_KEY = "historyTimeline.series";
 
 type SeriesDef = { key: string; label: string; stroke: string; col: number; scale: number };
@@ -621,9 +625,7 @@ function HistoryTimeline() {
     () => toPlotData(points, shown.map((s) => s.col), shown.map((s) => s.scale)),
     [points, shown]
   );
-  const modeKinds = (["heating", "hotWater", "noData", "defrost"] as const).filter((mode) =>
-    merged.modes.some((span) => span.mode === mode)
-  );
+  const modeKinds = STRIP_MODES.filter((mode) => merged.modes.some((span) => span.mode === mode));
 
   return (
     <div className="timeline-overlay">
@@ -654,7 +656,7 @@ function HistoryTimeline() {
               <span key={mode}>
                 <span
                   className="timeline-swatch"
-                  style={{ background: MODE_COLOURS[mode], height: `${mode === "defrost" ? DEFROST_BAR_PX : MODE_BAR_PX}px` }}
+                  style={{ background: MODE_COLOURS[mode], height: `${rowPx(mode)}px` }}
                 />
                 {MODE_LABELS[mode]}
               </span>

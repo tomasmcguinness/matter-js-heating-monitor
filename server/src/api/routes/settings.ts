@@ -1,5 +1,5 @@
-// Settings and status: /api/mqtt/config, /api/emoncms/*, /api/influxdb/* (no
-// firmware counterpart), /api/time/config
+// Settings and status: /api/mqtt/config, /api/emoncms/*, /api/influxdb/* and
+// /api/weather* (no firmware counterpart), /api/time/config
 // (app_main.cpp) and /api/status (storage/status_api.c).
 
 import os from 'node:os'
@@ -126,6 +126,33 @@ export function registerSettingsRoutes(app: FastifyInstance, monitor: Monitor): 
     const r = await influx.backfill(from)
     if (!r.ok) return sendText(reply, r.reason.startsWith('The date') ? 400 : 409, r.reason)
     return { from: r.from, ...influx.statusJson() }
+  })
+
+  // ---- weather (Open-Meteo; no firmware counterpart) -------------------------------
+  // Fields left out keep their saved values; null clears the location.
+  const weather = monitor.weather
+  app.get('/api/weather', async () => weather.currentJson())
+  app.get('/api/weather/config', async () => weather.configJson())
+  app.put('/api/weather/config', async (req, reply) => {
+    const b = body(req)
+    const bad = 'The latitude must be between -90 and 90 and the longitude between -180 and 180, and both are needed to switch weather on.'
+    const coord = (v: unknown): number | null | undefined | false =>
+      v === undefined ? undefined : v === null ? null : typeof v === 'number' ? v : false
+    const latitude = coord(b.latitude)
+    const longitude = coord(b.longitude)
+    if (latitude === false || longitude === false || (b.enabled !== undefined && typeof b.enabled !== 'boolean')) {
+      return sendText(reply, 400, bad)
+    }
+    const ok = await weather.update({ latitude, longitude, enabled: b.enabled as boolean | undefined })
+    if (!ok) return sendText(reply, 400, bad)
+    return weather.configJson()
+  })
+  app.get('/api/weather/status', async () => weather.statusJson())
+  // Fills every day with home history and no weather; runs in the background.
+  app.post('/api/weather/backfill', async (_req, reply) => {
+    if (!weather.location || !(weather.configJson().enabled as boolean)) return sendText(reply, 409, 'Weather is not enabled')
+    void weather.backfill()
+    return weather.statusJson()
   })
 
   // ---- time ------------------------------------------------------------------------

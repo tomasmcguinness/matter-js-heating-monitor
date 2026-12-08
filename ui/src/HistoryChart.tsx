@@ -3,15 +3,14 @@ import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { shiftDate, todayISO, type ModeSpan } from "./historyData";
 import {
-  DEFROST_BAR_PX,
-  MODE_BAR_PX,
   MODE_COLOURS,
-  MODE_LABELS,
   Y_AXIS_PX,
   Y_LABEL_PX,
   drawModes,
-  hasRunModes,
+  legendModes,
+  rowPx,
   stripHeightPx,
+  stripLabel,
 } from "./modeStrip";
 
 export type ChartSeries = {
@@ -44,7 +43,8 @@ export type ChartProps = {
   // water and air temperature, where a probe's last-digit jitter otherwise hides the trend.
   smooth?: boolean;
   // When the heat pump was heating and when it was making hot water, drawn as a strip along the
-  // bottom of the plot. Compared by identity like `data`, so memoise it.
+  // bottom of the plot, with defrosts and daylight on rows under it. Compared by identity like
+  // `data`, so memoise it.
   modes?: ModeSpan[];
 };
 
@@ -200,20 +200,18 @@ export function Chart({
       <div ref={holder} />
       {modes && modes.length > 0 && (
         <div className="text-muted small" style={{ textAlign: "center" }}>
-          {(["heating", "hotWater", "noData", "defrost"] as const)
-            .filter((mode) => (mode !== "noData" && mode !== "defrost" && hasRunModes(modes)) || modes.some((span) => span.mode === mode))
-            .map((mode) => (
+          {legendModes(modes).map((mode) => (
             <span key={mode} style={{ margin: "0 8px" }}>
               <span
                 style={{
                   display: "inline-block",
                   width: "12px",
-                  height: `${mode === "defrost" ? DEFROST_BAR_PX : MODE_BAR_PX}px`,
+                  height: `${rowPx(mode)}px`,
                   marginRight: "4px",
                   background: MODE_COLOURS[mode],
                 }}
               />
-              {MODE_LABELS[mode]}
+              {stripLabel(mode, modes)}
             </span>
           ))}
         </div>

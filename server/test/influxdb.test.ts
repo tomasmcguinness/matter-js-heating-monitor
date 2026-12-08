@@ -3,8 +3,11 @@
 
 import { afterEach, describe, expect, it } from 'vitest'
 import { gunzipSync } from 'node:zlib'
-import { H, KIND_HOME, KIND_RADIATOR, KIND_ROOM, fieldCount, type SeriesKind, type Storage } from '../src/storage/index.js'
+import { H, KIND_HOME, KIND_RADIATOR, KIND_ROOM, KIND_WEATHER, fieldCount, type SeriesKind, type Storage } from '../src/storage/index.js'
 import { InfluxDbExporter, lineFor } from '../src/services/influxdb.js'
+import { weatherRow } from '../src/domain/weather.js'
+import { dayStart } from '../src/util/time.js'
+import { sunTimes } from '../src/domain/sun.js'
 import { emptyHomeLive } from '../src/domain/home.js'
 import { at, freezeAt, tmpStorage } from './helpers.js'
 
@@ -56,6 +59,7 @@ function exporter(storage: Storage, fetchImpl: typeof fetch, flushedUntil: () =>
       interval: () => 5,
       name: (kind: SeriesKind, id: number) => names[`${kind}/${id}`] ?? null,
       home: () => ({ ...emptyHomeLive(), heatMeterPower: 4_200_000 }),
+      weatherLocation: () => ({ latitude: 51.5, longitude: -0.12 }),
     },
     fetchImpl,
   )
@@ -148,7 +152,7 @@ describe('InfluxDB export', () => {
     expect(influx.lines().filter(l => l.startsWith('heating_room,room=Living\\ room,room_id=1 '))).toHaveLength(6)
     expect(e.exportedUntil).toBe(at(DAY2) + 55)
     expect(e.statusJson()).toMatchObject({ catching_up: false })
-    expect(await storage.config.getSettings('influxdb-cursor')).toEqual({ exportedUntil: at(DAY2) + 55 })
+    expect(await storage.config.getSettings('influxdb-cursor')).toMatchObject({ exportedUntil: at(DAY2) + 55 })
   })
 
   it('waits for the files before filling a gap ahead of the queue', async () => {
@@ -208,5 +212,56 @@ describe('InfluxDB export', () => {
     expect(influx.lines()).toEqual([`heating_home heat_output_w=4200 ${at(DAY2, 12)}`])
     expect(await e.update({ url: 'ftp://x' })).toBe(false)
     expect(await e.update({ bucket: ' ' })).toBe(false)
+  })
+})
+
+describe('InfluxDB weather export', () => {
+  const weather = (ts: number) => ({ ts, row: weatherRow(ts, { temperature_2m: 7.25, wind_speed_10m: 3.4, cloud_cover: 60 }, 51.5, -0.12) })
+  const appendWeather = (storage: Storage, date: string, ts: number[]) =>
+    storage.history.appendSamples(KIND_WEATHER, 0, date, { kind: KIND_WEATHER, interval: 900, baseTs: dayStart(date) }, ts.map(weather))
+
+  it('writes weather lines, with its own cursor, even behind the history', async () => {
+    freezeAt(DAY2, 12, 7)
+    const { storage } = await tmpStorage()
+    const influx = fakeInflux()
+    const e = exporter(storage, influx.fetchImpl, () => at(DAY2, 12, 7))
+    await e.update({ enabled: true, url: 'http://influx:8086', bucket: 'heating' })
+    await e.kick()
+    // The history has been written to 12:07:05; the weather model's 12:00 and 12:15 samples arrive after.
+    e.record(at(DAY2, 12, 7) + 5, [{ kind: KIND_HOME, id: 0, row: homeRow(10) }])
+    await e.kick()
+    await appendWeather(storage, DAY2, [at(DAY2, 12, 0), at(DAY2, 12, 15)])
+    await e.kickWeather()
+
+    const lines = influx.lines().filter(l => l.startsWith('heating_weather'))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(new RegExp(`^heating_weather temperature_c=7.25,wind_speed_ms=3.4,cloud_cover_pct=60,sun_elevation_deg=[0-9.]+,sun_azimuth_deg=[0-9.]+,is_day=1i ${at(DAY2, 12, 15)}$`))
+    expect(e.weatherExportedUntil).toBe(at(DAY2, 12, 15))
+    expect(e.exportedUntil).toBe(at(DAY2, 12, 7) + 5)
+    expect(await storage.config.getSettings('influxdb-cursor')).toMatchObject({ weatherExportedUntil: at(DAY2, 12, 15) })
+  })
+
+  it('sends a backfilled weather day with its sun times', async () => {
+    freezeAt(DAY2, 12)
+    const { storage } = await tmpStorage()
+    const influx = fakeInflux()
+    const e = exporter(storage, influx.fetchImpl, () => at(DAY2, 12))
+    await e.update({ enabled: true, url: 'http://influx:8086', bucket: 'heating' })
+    await e.kick()
+    await appendWeather(storage, DAY1, [at(DAY1, 0), at(DAY1, 6), at(DAY1, 23, 45)])
+    await e.rewindWeather(DAY1)
+
+    const lines = influx.lines()
+    const sun = lines.find(l => l.startsWith('heating_sun '))!
+    const times = sunTimes(DAY1, 51.5, -0.12)
+    expect(sun).toBe(`heating_sun sunrise=${times.sunrise}i,daylight_s=${times.daylightS}i,sunset=${times.sunset}i ${at(DAY1)}`)
+    expect(lines.filter(l => l.startsWith('heating_weather '))).toHaveLength(3)
+    expect(e.weatherExportedUntil).toBe(at(DAY1, 23, 45))
+    // The history cursor is untouched.
+    expect(e.exportedUntil).toBe(at(DAY2, 12))
+    // Nothing new: nothing sent again.
+    influx.sent.length = 0
+    await e.kickWeather()
+    expect(influx.sent).toHaveLength(0)
   })
 })

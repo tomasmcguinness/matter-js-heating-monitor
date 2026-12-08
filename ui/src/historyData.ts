@@ -29,6 +29,9 @@ export type HistoryResponse = {
   // What the slots flagged as defrosting used: part of energyWh and modes, not in addition to them.
   // Null for a day on which the defrost flag was never recorded (absent from older firmware).
   defrost?: DefrostEnergy | null;
+  // KIND_HOME only, from the matter.js server when a weather location is saved: the day's sunrise
+  // and sunset (null when the sun does not rise or set) and the day's bounds, in unix seconds.
+  sun?: { sunrise: number | null; sunset: number | null; daylight_s: number; day_start: number; day_end: number };
   reason?: string;
 };
 
@@ -175,7 +178,10 @@ export function fieldsMatch(body: HistoryResponse, expected: string[]): boolean 
 //
 // "defrost" is not a mode: it happens inside a heating or hot water run, and its spans overlap
 // theirs. Chart draws it on a row of its own under the mode strip for that reason.
-export type ModeSpan = { from: number; to: number; mode: "heating" | "hotWater" | "noData" | "defrost" };
+//
+// "daylight" and "night" are not modes either: they are sunrise to sunset and the rest of the day,
+// drawn on a row of their own under the defrost row.
+export type ModeSpan = { from: number; to: number; mode: "heating" | "hotWater" | "noData" | "defrost" | "daylight" | "night" };
 
 // The heat pump's mode over a day, from the home series' heatingRunning and dhwRunning columns,
 // plus when it was defrosting.
@@ -195,9 +201,38 @@ export type ModeSpan = { from: number; to: number; mode: "heating" | "hotWater" 
 // pump picked -- is still a day with no spans, rather than a strip that is grey end to end.
 //
 // The defrost spans follow the mode spans in the list, built the same way from the defrosting
-// column -- see defrostSpans().
+// column -- see defrostSpans() -- and the daylight and night spans follow those -- see sunSpans().
 export function modeSpans(body: HistoryResponse | null): ModeSpan[] {
-  return [...runningSpans(body), ...defrostSpans(body)];
+  return [...runningSpans(body), ...defrostSpans(body), ...sunSpans(body)];
+}
+
+// Daylight from sunrise to sunset and night either side, covering the whole day, from the sun times
+// the server sends with a home day. None when it sends none: firmware, or no location saved. A day
+// the sun never sets is all daylight; one it never rises, all night.
+function sunSpans(body: HistoryResponse | null): ModeSpan[] {
+  const sun = body?.sun;
+
+  if (!sun) {
+    return [];
+  }
+
+  const { sunrise, sunset, day_start: start, day_end: end } = sun;
+
+  if (sunrise === null || sunset === null) {
+    return [{ from: start, to: end, mode: sun.daylight_s > 0 ? "daylight" : "night" }];
+  }
+
+  const spans: ModeSpan[] = [];
+
+  if (sunrise > start) {
+    spans.push({ from: start, to: sunrise, mode: "night" });
+  }
+  spans.push({ from: Math.max(start, sunrise), to: Math.min(end, sunset), mode: "daylight" });
+  if (sunset < end) {
+    spans.push({ from: sunset, to: end, mode: "night" });
+  }
+
+  return spans;
 }
 
 // When the heat pump was defrosting, from the home series' defrosting column. Only time it was

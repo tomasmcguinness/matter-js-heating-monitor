@@ -22,6 +22,7 @@ import { MqttService } from './services/mqtt.js'
 import { EmoncmsUploader } from './services/emoncms.js'
 import { MyHeatPumpPusher } from './services/myheatpump.js'
 import { InfluxDbExporter } from './services/influxdb.js'
+import { WeatherService } from './services/weather.js'
 import { MdnsResponder } from './net/mdnsResponder.js'
 import { log } from './util/log.js'
 
@@ -61,6 +62,7 @@ export class Monitor {
   readonly emoncms: EmoncmsUploader
   readonly myheatpump: MyHeatPumpPusher
   readonly influxdb: InfluxDbExporter
+  readonly weather: WeatherService
   readonly mdns: MdnsResponder
   readonly startedAt = Date.now()
   /** Broadcast hook set by the WebSocket server. */
@@ -139,6 +141,16 @@ export class Monitor {
         interval: () => this.history.activeInterval,
         name: (kind, id) => (kind === KIND_ROOM ? this.rooms.find(id)?.name : this.radiators.find(id)?.name) ?? null,
         home: () => this.home.live,
+        weatherLocation: () => this.weather.location,
+      },
+      overrides.fetch,
+    )
+    this.weather = new WeatherService(
+      cs,
+      this.storage.history,
+      {
+        appended: () => void this.influxdb.kickWeather(),
+        backfilled: date => void this.influxdb.rewindWeather(date),
       },
       overrides.fetch,
     )
@@ -163,12 +175,13 @@ export class Monitor {
     await this.emoncms.load()
     await this.myheatpump.load()
     await this.influxdb.load()
+    await this.weather.load()
     await this.time.load()
     if (this.home.config.loggingIntervalSeconds) this.history.setInterval(this.home.config.loggingIntervalSeconds)
     this.heating.updateAllRoomsHeatLoss()
   }
 
-  /** Start background work: Matter, history, MQTT, emoncms, InfluxDB, mDNS. */
+  /** Start background work: Matter, history, MQTT, emoncms, InfluxDB, weather, mDNS. */
   async start(): Promise<void> {
     this.sublog.record(0, SUBLOG_BOOT)
     if (this.config.matter.enabled) {
@@ -187,6 +200,7 @@ export class Monitor {
     this.emoncms.start()
     this.myheatpump.start()
     this.influxdb.start()
+    this.weather.start()
     try {
       this.mdns.start()
     } catch (e) {
@@ -199,6 +213,8 @@ export class Monitor {
     this.emoncms.stop()
     this.myheatpump.stop()
     this.heating.stop()
+    this.weather.stop()
+    await this.weather.idle()
     await this.history.stop()
     // After the last flush, so the cursor saved covers what was queued.
     await this.influxdb.stop()

@@ -3,9 +3,10 @@
 
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { Monitor } from '../../monitor.js'
-import { KIND_HOME, KIND_RADIATOR, KIND_ROOM, type SeriesKind } from '../../storage/index.js'
+import { KIND_HOME, KIND_RADIATOR, KIND_ROOM, KIND_WEATHER, type SeriesKind } from '../../storage/index.js'
 import { dayJson, requestedPoints } from '../../domain/history.js'
-import { clockIsSet, isValidDate, today } from '../../util/time.js'
+import { addDays, clockIsSet, dayStart, isValidDate, today } from '../../util/time.js'
+import { sunTimes } from '../../domain/sun.js'
 import { q, type Query } from '../params.js'
 
 /** ?date= (must be YYYY-MM-DD) or today; undefined when neither is possible. */
@@ -35,7 +36,19 @@ export function registerHistoryRoutes(app: FastifyInstance, monitor: Monitor): v
   }
   const dates = async (kind: SeriesKind, id: number) => ({ storage: 'ok', dates: await store.listDates(kind, id) })
 
-  app.get('/api/history', async (req, reply) => series(KIND_HOME, 0, q(req), reply))
+  // The home day also carries the day's sunrise and sunset when a weather location is saved (no
+  // firmware counterpart), so the charts can draw daylight under the mode strip.
+  app.get('/api/history', async (req, reply) => {
+    const body = await series(KIND_HOME, 0, q(req), reply)
+    const loc = monitor.weather.location
+    const date = requestedDate(q(req))
+    if (!loc || !date || reply.sent) return body
+    const t = sunTimes(date, loc.latitude, loc.longitude)
+    return {
+      ...body,
+      sun: { sunrise: t.sunrise, sunset: t.sunset, daylight_s: t.daylightS, day_start: dayStart(date), day_end: dayStart(addDays(date, 1)) },
+    }
+  })
   app.get('/api/history/dates', async () => dates(KIND_HOME, 0))
 
   for (const [path, kind] of [
@@ -53,6 +66,10 @@ export function registerHistoryRoutes(app: FastifyInstance, monitor: Monitor): v
       return dates(kind, id)
     })
   }
+
+  // The Open-Meteo weather series (no firmware counterpart).
+  app.get('/api/history/weather', async (req, reply) => series(KIND_WEATHER, 0, q(req), reply))
+  app.get('/api/history/weather/dates', async () => dates(KIND_WEATHER, 0))
 
   app.get('/api/history/totals', async () => monitor.totals.json())
 

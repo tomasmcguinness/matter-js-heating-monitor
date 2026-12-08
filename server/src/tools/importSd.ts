@@ -29,7 +29,8 @@ export const HISTORY_VERSION = 2
 const HISTORY_HOME_V3_VERSION = 3
 const HISTORY_HOME_V3_RECORD_SIZE = 40
 const HISTORY_HEADER_SIZE = 16
-const RECORD_SIZE: Record<SeriesKind, number> = { [KIND_HOME]: 28, [KIND_ROOM]: 8, [KIND_RADIATOR]: 8 }
+// The firmware has no weather series.
+const RECORD_SIZE: Partial<Record<SeriesKind, number>> = { [KIND_HOME]: 28, [KIND_ROOM]: 8, [KIND_RADIATOR]: 8 }
 
 export const SUBLOG_MAGIC = 0x4c425553 // 'SUBL'
 const SUBLOG_HEADER_SIZE = 8

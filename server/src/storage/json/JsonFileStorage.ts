@@ -2,10 +2,11 @@
 //
 // Layout under <dataDir>:
 //   config/nodes.json, rooms.json, radiators.json, home.json   (was NVS blobs)
-//   config/settings-<mqtt|emoncms|time|myheatpump|influxdb|influxdb-cursor>.json (was NVS namespaces)
+//   config/settings-<mqtt|emoncms|time|myheatpump|influxdb|influxdb-cursor|weather>.json (was NVS namespaces)
 //   history/home/<YYYY-MM-DD>.ndjson                            (was /sdcard/home-<date>)
 //   history/room-<id>/<YYYY-MM-DD>.ndjson                       (was /sdcard/room-<id>/<date>)
 //   history/rad-<id>/<YYYY-MM-DD>.ndjson                        (was /sdcard/rad-<id>/<date>)
+//   history/weather/<YYYY-MM-DD>.ndjson                         (Open-Meteo; no firmware counterpart)
 //   cache/cop-totals.json                                       (was /sdcard/cop-totals)
 //   subs/<YYYY-MM-DD>.ndjson                                    (was /sdcard/subs/<date>)
 //
@@ -23,6 +24,7 @@ import { isValidDate } from '../../util/time.js'
 import {
   KIND_HOME,
   KIND_RADIATOR,
+  KIND_WEATHER,
   KIND_ROOM,
   fieldCount,
   type CacheStore,
@@ -96,6 +98,7 @@ async function walk(dir: string, base: string, out: StoredItem[]): Promise<void>
 
 function seriesDir(kind: SeriesKind, id: number): string {
   if (kind === KIND_HOME) return 'home'
+  if (kind === KIND_WEATHER) return 'weather'
   if (!Number.isSafeInteger(id) || id < 0) throw new Error(`Bad series id ${id}`)
   if (kind === KIND_ROOM) return `room-${id}`
   if (kind === KIND_RADIATOR) return `rad-${id}`
