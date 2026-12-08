@@ -202,7 +202,7 @@ Every 15 minutes it fetches yesterday and today from the forecast API and append
 | `sun_elevation_deg`, `sun_azimuth_deg` | 0.01 ° | worked out locally (NOAA's equations); azimuth clockwise from north |
 | `is_day` | 0/1 | the sun is above −0.833° (sunrise to sunset) |
 
-**Backfill.** When weather is switched on, at each start, and when **Backfill** is pressed, every day that has home history and no weather (except today) is fetched. The last 90 days come from the forecast API at 15 minutes. Older days come from the [historical archive](https://open-meteo.com/en/docs/historical-weather-api) hourly, a year per request. A day with no readings at all is left for the next backfill.
+**Backfill.** When weather is switched on, at each start, and when **Backfill** is pressed, every day that has home history and no weather (except today) is fetched. The last 90 days come from the forecast API at 15 minutes, where it has them: it lists 92 past days but fills only about the last 60. The rest, and older days, come from the [historical archive](https://open-meteo.com/en/docs/historical-weather-api) hourly, a year per request. A day with no readings at all is left for the next backfill.
 
 | Endpoint | |
 |---|---|

@@ -187,6 +187,23 @@ describe('weather', () => {
     expect(await s.backfill()).toBe(0)
   })
 
+  it('takes recent days the forecast API returns as null from the archive', async () => {
+    freezeAt(TODAY, 9)
+    const { storage } = await tmpStorage()
+    const gap = '2026-02-20'
+    await seedHome(storage, gap)
+    // The forecast's past days start well after `gap`: Open-Meteo sends those times with nulls.
+    const om = fakeOpenMeteo(() => forecastBody(dayStart('2026-03-01'), dayStart(addDays(TODAY, 1))))
+    await storage.config.putSettings('weather', { enabled: true, latitude: LAT, longitude: LON })
+    const { s, events } = await service(storage, om.fetchImpl)
+    expect(await s.backfill()).toBe(1)
+    const g = (await storage.history.readDay(KIND_WEATHER, 0, gap))!
+    expect([g.interval, g.rows.length, g.rows[0][W.tempC100]]).toEqual([3600, 24, -250])
+    expect(om.urls.map(u => u.hostname)).toEqual(['api.open-meteo.com', 'archive-api.open-meteo.com'])
+    expect(events.backfilled).toEqual([gap])
+    expect(s.statusJson()).toMatchObject({ backfill: { days_done: 2, days_total: 2 } })
+  })
+
   it('records an error and does not write', async () => {
     freezeAt(TODAY, 9)
     const { storage } = await tmpStorage()

@@ -10,7 +10,8 @@
 //
 // A backfill writes whole days for every date the home history has and the
 // weather series does not: from the forecast API at 15 minutes for the last 90
-// days, and from the archive API hourly before that. It runs when weather is
+// days where it has them (it returns null beyond about 60), and from the
+// archive API hourly for the rest. It runs when weather is
 // first switched on, at each start, and on request.
 
 import {
@@ -319,7 +320,7 @@ export class WeatherService {
         log.info('weather', `Backfilling weather for ${missing.length} days`)
         const recentFrom = addDays(todayDate, -FORECAST_BACKFILL_DAYS)
         const recent = missing.filter(d => d >= recentFrom)
-        const old = missing.filter(d => d < recentFrom)
+        let old = missing.filter(d => d < recentFrom)
 
         if (recent.length) {
           const res = await this.#get(FORECAST_URL, {
@@ -331,7 +332,17 @@ export class WeatherService {
             forecast_days: 1,
           })
           if (generation !== this.#generation) return written.length
-          if (res) written.push(...(await this.#writeDays(recent, samplesFrom(res, 'minutely_15'), QUARTER_S, loc)))
+          if (res) {
+            const done = await this.#writeDays(recent, samplesFrom(res, 'minutely_15'), QUARTER_S, loc)
+            written.push(...done)
+            // The forecast API lists 92 past days but fills only the last 60 or so; the rest
+            // come back null and are fetched from the archive with the older days.
+            const left = recent.filter(d => !done.includes(d))
+            if (left.length) {
+              old = [...old, ...left].sort()
+              b.daysTotal += left.length
+            }
+          }
         }
 
         // Runs of up to a year per request, a day either side for the time zone.
