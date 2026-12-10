@@ -273,3 +273,33 @@ describe('MCP', () => {
     expect(r.json().error).toEqual({ code: -32602, message: 'Unknown tool' })
   })
 })
+
+describe('floorplan (3D house page)', () => {
+  it('stores a heatlossdb home and its room map', async () => {
+    const { app } = await server()
+    let r = await app.inject({ url: '/api/floorplan' })
+    expect([r.statusCode, r.body]).toEqual([404, 'No floorplan'])
+    expect((await app.inject({ url: '/api/floorplan/map' })).json()).toEqual({ rooms: {}, radiators: {} })
+
+    r = await app.inject({ method: 'PUT', url: '/api/floorplan', ...json({ rooms: [] }) })
+    expect([r.statusCode, r.body]).toEqual([400, 'Not a heatlossdb home or RoomPlan scan'])
+
+    // Bigger than the server's usual 1 MB body limit.
+    const home = { walls: [], doors: [], windows: [], openings: [], pad: 'x'.repeat(2 * 1024 * 1024), edits: { rooms: {} } }
+    r = await app.inject({ method: 'PUT', url: '/api/floorplan', ...json(home) })
+    expect([r.statusCode, r.body]).toEqual([200, 'Saved'])
+    expect((await app.inject({ url: '/api/floorplan' })).json()).toEqual(home)
+
+    const map = { rooms: { 'scanroom-0': 1 }, radiators: { '2': { scanRoomId: 'scanroom-0', x: 1, z: 2, rotY: 0 } } }
+    r = await app.inject({ method: 'PUT', url: '/api/floorplan/map', ...json({ rooms: {} }) })
+    expect(r.statusCode).toBe(400)
+    r = await app.inject({ method: 'PUT', url: '/api/floorplan/map', ...json(map) })
+    expect([r.statusCode, r.body]).toEqual([200, 'Saved'])
+    expect((await app.inject({ url: '/api/floorplan/map' })).json()).toEqual(map)
+
+    r = await app.inject({ method: 'DELETE', url: '/api/floorplan' })
+    expect(r.statusCode).toBe(200)
+    expect((await app.inject({ url: '/api/floorplan' })).statusCode).toBe(404)
+    expect((await app.inject({ url: '/api/floorplan/map' })).json()).toEqual({ rooms: {}, radiators: {} })
+  })
+})

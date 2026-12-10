@@ -176,7 +176,18 @@ export interface TimeSettings {
   ntp_server: string
 }
 
-export type SettingsKind = 'mqtt' | 'emoncms' | 'time' | 'myheatpump' | 'influxdb' | 'influxdb-cursor' | 'weather'
+export type SettingsKind =
+  | 'mqtt'
+  | 'emoncms'
+  | 'time'
+  | 'myheatpump'
+  | 'influxdb'
+  | 'influxdb-cursor'
+  | 'weather'
+  // The 3D house page (no firmware counterpart): a heatlossdb home export, and how its scanned rooms
+  // and mock radiator places link to this monitor's rooms and radiators.
+  | 'floorplan'
+  | 'floorplan-map'
 
 export interface ConfigStore {
   getNodes(): Promise<NodesData | null>

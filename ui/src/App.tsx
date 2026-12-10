@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { NavLink, Navigate, Routes, Route, useLocation, useParams } from "react-router";
 import './App.css'
 import Home from './Home.tsx'
@@ -30,6 +31,9 @@ import Settings from "./Settings.tsx";
 import Status from "./Status.tsx";
 import Diagnostics from "./Diagnostics.tsx";
 
+// three.js is big, so the 3D house loads only when its page is opened.
+const House = lazy(() => import("./house/House.tsx"));
+
 // The Radiators tab became Emitters. Old links and bookmarks still land on the same page.
 function RadiatorRedirect({ suffix = "" }: { suffix?: string }) {
   const { radiatorId } = useParams();
@@ -38,10 +42,10 @@ function RadiatorRedirect({ suffix = "" }: { suffix?: string }) {
 
 function App() {
 
-  // The layout schematic widens with the radiator count, so it gets the whole screen rather than
+  // The layout schematic widens with the radiator count, and the 3D house wants the room, so they get the whole screen rather than
   // Bootstrap's fixed-width container. Every other page keeps the container.
   const { pathname } = useLocation();
-  const containerClass = pathname === "/layout" ? "container-fluid" : "container";
+  const containerClass = pathname === "/layout" || pathname === "/house" ? "container-fluid" : "container";
 
   return (
     <>
@@ -61,6 +65,9 @@ function App() {
               </li>
               <li className="nav-item">
                 <NavLink className="nav-link" to="/heat">Heat</NavLink>
+              </li>
+              <li className="nav-item">
+                <NavLink className="nav-link" to="/house">House</NavLink>
               </li>
               <li className="nav-item">
                 <NavLink className="nav-link" to="/rooms">Rooms</NavLink>
@@ -96,6 +103,7 @@ function App() {
 
             <Route path="/layout" element={<Layout />} />
             <Route path="/heat" element={<Heat />} />
+            <Route path="/house" element={<Suspense fallback={<p className="text-muted">Loading…</p>}><House /></Suspense>} />
 
             <Route path="/rooms" element={<Rooms />} />
             <Route path="/rooms/add" element={<AddRoom />} />

@@ -13,6 +13,7 @@ import { registerHomeRoutes } from './routes/home.js'
 import { registerHistoryRoutes } from './routes/history.js'
 import { registerSettingsRoutes } from './routes/settings.js'
 import { registerCompanionRoutes } from './routes/companion.js'
+import { registerFloorplanRoutes } from './routes/floorplan.js'
 import { registerWebSocket } from './ws.js'
 import { registerMcp } from './mcp.js'
 import { log } from '../util/log.js'
@@ -55,6 +56,7 @@ export async function buildServer(monitor: Monitor, opts: { logger?: boolean } =
   registerHistoryRoutes(app, monitor)
   registerSettingsRoutes(app, monitor)
   registerCompanionRoutes(app, monitor)
+  registerFloorplanRoutes(app, monitor)
   registerMcp(app, monitor)
 
   const notFound = (url: string, reply: FastifyReply) => sendError(reply, 404, `No such endpoint: ${url}`)

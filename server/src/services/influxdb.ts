@@ -8,6 +8,12 @@
 //   heating_home                                   heat_output_w, electrical_input_w, flow_temp_c, ...
 //   heating_room,room=<name>,room_id=<id>          temperature_c, target_temp_c
 //   heating_radiator,radiator=<name>,radiator_id=<id>  flow_temp_c, return_temp_c
+//
+// Live points also carry the figures worked out from the readings and not
+// recorded in the history (emitter output, heat input, heat loss; see
+// homeLiveFields and friends). Points read back from the files lack them, so
+// those fields cover only the stretches sent live. Writing a file point over a
+// live one keeps them: InfluxDB merges a point's fields.
 //   heating_weather                                temperature_c, wind_speed_ms, solar_radiation_wm2, ... (Open-Meteo)
 //   heating_sun                                    sunrise, sunset, daylight_s: one point per local day, at its midnight
 //
@@ -42,6 +48,7 @@ import {
   type SeriesKind,
 } from '../storage/index.js'
 import type { HomeLive } from '../domain/home.js'
+import type { RadiatorLive, RoomLive } from '../domain/rooms.js'
 import { homeRow, type SampledRecord } from '../domain/history.js'
 import { WEATHER_FIELDS } from '../domain/weather.js'
 import { sunTimes, type SunTimes } from '../domain/sun.js'
@@ -111,8 +118,62 @@ const RADIATOR_FIELDS: readonly FieldDef[] = [
 /** Line protocol tag value: commas, equals signs and spaces escaped; no backslashes or line breaks. */
 const escapeTag = (v: string) => v.replace(/[\r\n]+/g, ' ').replace(/\\/g, '/').replace(/([,= ])/g, '\\$1')
 
+/** Figures worked out live, by field name, in plain units; an absent figure is left out. */
+export type LiveFields = Record<string, number>
+
+/**
+ * The home's emitter totals and heat loss, as /api/home gives them. The totals
+ * add up what is known: an emitter with no reading is left out of them.
+ * `radiatorOutputs` are the radiators' outputs (not the manifolds').
+ */
+export function homeLiveFields(h: HomeLive, radiatorOutputs: (number | null)[], anyRoomMeasured: boolean): LiveFields {
+  const f: LiveFields = {}
+  const radiators = radiatorOutputs.some(o => o !== null) ? h.totalRadiatorOutput : null
+  if (radiators !== null) f.radiator_output_w = radiators
+  if (h.totalUfhOutput !== null) f.ufh_output_w = h.totalUfhOutput
+  if (radiators !== null || h.totalUfhOutput !== null) f.emitter_output_w = (radiators ?? 0) + (h.totalUfhOutput ?? 0)
+  if (h.ufhUnassignedOutput !== null) f.ufh_unassigned_w = h.ufhUnassignedOutput
+  if (h.outdoorTemperature !== null) {
+    f.predicted_heat_loss_w = h.totalPredictedHeatLossAtCurrentTemperature
+    if (anyRoomMeasured) f.measured_heat_loss_w = h.totalMeasuredHeatLossAtCurrentTemperature
+  }
+  return f
+}
+
+/** A room's heat input (as /api/rooms) and its heat loss at its current temperature. */
+export function roomLiveFields(l: RoomLive, radiatorOutputs: (number | null)[]): LiveFields {
+  const f: LiveFields = {}
+  const known = radiatorOutputs.filter((o): o is number => o !== null)
+  const radiators = known.length ? known.reduce((a, b) => a + b, 0) : null
+  if (radiators !== null) f.radiator_input_w = radiators
+  if (l.ufhInput !== null) f.ufh_input_w = l.ufhInput
+  if (radiators !== null || l.ufhInput !== null) f.heat_input_w = (radiators ?? 0) + (l.ufhInput ?? 0)
+  const hl = l.heatLoss
+  if (hl.hasPredicted && l.currentTemperature !== null) f.predicted_heat_loss_w = hl.predictedAtCurrent
+  if (hl.hasMeasured) {
+    f.measured_heat_loss_w = hl.measuredAtCurrent
+    f.measured_w_per_k = hl.measuredPerDegree
+  }
+  return f
+}
+
+/** A radiator's or manifold's output, and a manifold's flow. */
+export function radiatorLiveFields(l: RadiatorLive): LiveFields {
+  const f: LiveFields = {}
+  if (l.heatOutput !== null) f.output_w = l.heatOutput
+  if (l.ufhFlowLph !== null) f.ufh_flow_lph = l.ufhFlowLph
+  return f
+}
+
 /** One record as a line of line protocol at unix second `ts`, or null when it holds no reading. */
-export function lineFor(kind: SeriesKind, id: number, name: string | null, ts: number, row: (number | null)[]): string | null {
+export function lineFor(
+  kind: SeriesKind,
+  id: number,
+  name: string | null,
+  ts: number,
+  row: (number | null)[],
+  live?: LiveFields | null,
+): string | null {
   let head: string
   let defs: readonly FieldDef[]
   const nameTag = (key: string) => (name && name.trim() ? `,${key}=${escapeTag(name.trim())}` : '')
@@ -135,6 +196,7 @@ export function lineFor(kind: SeriesKind, id: number, name: string | null, ts: n
     if (v === null || v === undefined) continue
     fields.push(d.flag ? `${d.name}=${v ? 1 : 0}i` : `${d.name}=${v / d.divisor}`)
   }
+  for (const [k, v] of Object.entries(live ?? {})) if (Number.isFinite(v)) fields.push(`${k}=${v}`)
   return fields.length ? `${head} ${fields.join(',')} ${ts}` : null
 }
 
@@ -165,6 +227,8 @@ export interface InfluxDbSources {
   /** A room's or radiator's current name, for its tag. */
   name(kind: SeriesKind, id: number): string | null
   home(): HomeLive
+  /** The figures worked out live for a series (homeLiveFields and friends), or null. */
+  live?(kind: SeriesKind, id: number): LiveFields | null
   /** The weather location, for the sun's daily times. */
   weatherLocation(): { latitude: number; longitude: number } | null
 }
@@ -312,7 +376,8 @@ export class InfluxDbExporter {
     if (!this.#active()) return
     const lines: string[] = []
     for (const r of records) {
-      const line = lineFor(r.kind, r.id, r.kind === KIND_HOME ? null : this.sources.name(r.kind, r.id), now, r.row)
+      const name = r.kind === KIND_HOME ? null : this.sources.name(r.kind, r.id)
+      const line = lineFor(r.kind, r.id, name, now, r.row, this.sources.live?.(r.kind, r.id))
       if (line) lines.push(line)
     }
     if (!lines.length) return
@@ -582,7 +647,7 @@ export class InfluxDbExporter {
     if (this.#testing) return fail('A test is already in progress')
     if (!clockIsSet()) return fail('The clock has not been set yet')
     const ts = nowUnix()
-    const line = lineFor(KIND_HOME, 0, null, ts, homeRow(this.sources.home()))
+    const line = lineFor(KIND_HOME, 0, null, ts, homeRow(this.sources.home()), this.sources.live?.(KIND_HOME, 0))
     if (!line) return fail('There are no readings to send')
     this.#testing = true
     try {
