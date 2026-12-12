@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { HeatingConfig } from './config.js'
-import { KIND_HOME, KIND_RADIATOR, KIND_ROOM, createStorage, type SeriesKind, type Storage } from './storage/index.js'
+import { KIND_ROOM, createStorage, type Storage } from './storage/index.js'
 import { NodeRegistry } from './domain/nodes.js'
 import { RadiatorRegistry, RoomRegistry } from './domain/rooms.js'
 import { CommodityPriceReadings, HeatPumpReadings, HomeState } from './domain/home.js'
@@ -21,7 +21,7 @@ import { MatterController } from './matter/controller.js'
 import { MqttService } from './services/mqtt.js'
 import { EmoncmsUploader } from './services/emoncms.js'
 import { MyHeatPumpPusher } from './services/myheatpump.js'
-import { InfluxDbExporter, homeLiveFields, radiatorLiveFields, roomLiveFields, type LiveFields } from './services/influxdb.js'
+import { InfluxDbExporter } from './services/influxdb.js'
 import { isUfhManifold } from './domain/ufh.js'
 import { WeatherService } from './services/weather.js'
 import { MdnsResponder } from './net/mdnsResponder.js'
@@ -91,16 +91,21 @@ export class Monitor {
     }
     this.history = new HistoryLogger(this.storage.history, {
       home: () => this.home.live,
+      homeExtras: () => this.heating.homeExtras(),
       rooms: () =>
-        this.rooms.all.map(r => [
-          r.roomId,
-          r.temperatureSensor.nodeId !== 0 ? this.rooms.live(r.roomId).currentTemperature : null,
-          r.targetTemperature,
-        ]),
+        this.rooms.all.map(r => {
+          const l = this.rooms.live(r.roomId)
+          return [r.roomId, r.temperatureSensor.nodeId !== 0 ? l.currentTemperature : null, r.targetTemperature, r.ufhShares?.length ? l.ufhInput : null]
+        }),
       radiators: () =>
         this.radiators.all.map(r => {
           const l = this.radiators.live(r.radiatorId)
-          return [r.radiatorId, r.flowSensor.nodeId !== 0 ? l.flowTemp : null, r.returnSensor.nodeId !== 0 ? l.returnTemp : null]
+          return [
+            r.radiatorId,
+            r.flowSensor.nodeId !== 0 ? l.flowTemp : null,
+            r.returnSensor.nodeId !== 0 ? l.returnTemp : null,
+            isUfhManifold(r) ? l.ufhFlowLph : null,
+          ]
         }),
     })
     this.heating.intervals = () => ({ configured: this.history.interval, active: this.history.activeInterval })
@@ -142,7 +147,8 @@ export class Monitor {
         interval: () => this.history.activeInterval,
         name: (kind, id) => (kind === KIND_ROOM ? this.rooms.find(id)?.name : this.radiators.find(id)?.name) ?? null,
         home: () => this.home.live,
-        live: (kind, id) => this.liveFields(kind, id),
+        homeExtras: () => this.heating.homeExtras(),
+        layout: () => ({ rooms: this.rooms.all, radiators: this.radiators.all }),
         weatherLocation: () => this.weather.location,
       },
       overrides.fetch,
@@ -222,21 +228,5 @@ export class Monitor {
     await this.influxdb.stop()
     await this.mqtt.stop()
     await this.matter.stop()
-  }
-
-  /** The figures the InfluxDB export adds to a live point: what /api/home, /api/rooms and /api/radiators show. */
-  private liveFields(kind: SeriesKind, id: number): LiveFields | null {
-    const output = (radiatorId: number) => (this.radiators.find(radiatorId) ? this.radiators.live(radiatorId).heatOutput : null)
-    if (kind === KIND_HOME) {
-      const outputs = this.radiators.all.filter(r => !isUfhManifold(r)).map(r => this.radiators.live(r.radiatorId).heatOutput)
-      const measured = this.rooms.all.some(r => this.rooms.live(r.roomId).heatLoss.hasMeasured)
-      return homeLiveFields(this.home.live, outputs, measured)
-    }
-    if (kind === KIND_ROOM) {
-      const room = this.rooms.find(id)
-      return room ? roomLiveFields(this.rooms.live(id), room.radiatorIds.map(output)) : null
-    }
-    if (kind === KIND_RADIATOR) return this.radiators.find(id) ? radiatorLiveFields(this.radiators.live(id)) : null
-    return null
   }
 }

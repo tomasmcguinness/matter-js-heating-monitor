@@ -4,8 +4,8 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { gunzipSync } from 'node:zlib'
 import { H, KIND_HOME, KIND_RADIATOR, KIND_ROOM, KIND_WEATHER, fieldCount, type SeriesKind, type Storage } from '../src/storage/index.js'
-import { InfluxDbExporter, homeLiveFields, lineFor, radiatorLiveFields, roomLiveFields, type LiveFields } from '../src/services/influxdb.js'
-import { emptyHeatLoss } from '../src/domain/rooms.js'
+import { InfluxDbExporter, lineFor } from '../src/services/influxdb.js'
+import type { Layout } from '../src/domain/derived.js'
 import { weatherRow } from '../src/domain/weather.js'
 import { dayStart } from '../src/util/time.js'
 import { sunTimes } from '../src/domain/sun.js'
@@ -54,7 +54,7 @@ function exporter(
   storage: Storage,
   fetchImpl: typeof fetch,
   flushedUntil: () => number = () => 0,
-  live?: (kind: SeriesKind, id: number) => LiveFields | null,
+  layout?: Layout,
 ) {
   const names: Record<string, string> = { [`${KIND_ROOM}/1`]: 'Living room', [`${KIND_RADIATOR}/2`]: 'Bay' }
   const e = new InfluxDbExporter(
@@ -66,7 +66,7 @@ function exporter(
       name: (kind: SeriesKind, id: number) => names[`${kind}/${id}`] ?? null,
       home: () => ({ ...emptyHomeLive(), heatMeterPower: 4_200_000 }),
       weatherLocation: () => ({ latitude: 51.5, longitude: -0.12 }),
-      live,
+      layout: layout ? () => layout : undefined,
     },
     fetchImpl,
   )
@@ -92,72 +92,23 @@ describe('line protocol', () => {
     expect(lineFor(KIND_HOME, 0, null, 100, homeRow(null))).toBeNull()
   })
 
-  it('appends the live figures as floats, after the recorded ones', () => {
+  it('writes the port-only columns, the heat demand as an integer', () => {
+    const r = homeRow(null)
+    r[H.heatingSetpointC100] = 3850
+    r[H.dhwHeatDemand] = 4
+    r[H.heatPumpPowerW] = 812
+    r[H.priceE4] = 2453
+    expect(lineFor(KIND_HOME, 0, null, 100, r)).toBe('heating_home heating_setpoint_c=38.5,dhw_heat_demand=4i,heat_pump_power_w=812,electricity_price=0.2453 100')
+    expect(lineFor(KIND_ROOM, 1, null, 100, [null, null, null, null, 697])).toBe('heating_room,room_id=1 ufh_input_w=697 100')
+    expect(lineFor(KIND_RADIATOR, 5, null, 100, [null, null, null, null, 240])).toBe('heating_radiator,radiator_id=5 ufh_flow_lph=240 100')
+  })
+
+  it('appends the derived figures as floats, after the recorded ones', () => {
     expect(lineFor(KIND_HOME, 0, null, 100, homeRow(3500), { emitter_output_w: 3540, ufh_output_w: 1749 })).toBe(
       'heating_home heat_output_w=3500,emitter_output_w=3540,ufh_output_w=1749 100',
     )
     expect(lineFor(KIND_RADIATOR, 2, null, 100, [null, null, null, null], { output_w: 0 })).toBe('heating_radiator,radiator_id=2 output_w=0 100')
     expect(lineFor(KIND_HOME, 0, null, 100, homeRow(null), {})).toBeNull()
-  })
-})
-
-describe('live figures', () => {
-  const home = (over: Partial<ReturnType<typeof emptyHomeLive>> = {}) => ({
-    ...emptyHomeLive(),
-    outdoorTemperature: 1030,
-    totalRadiatorOutput: 1791,
-    totalUfhOutput: 1749,
-    ufhUnassignedOutput: 19,
-    totalPredictedHeatLossAtCurrentTemperature: 3542,
-    totalMeasuredHeatLossAtCurrentTemperature: 3456,
-    ...over,
-  })
-
-  it('gives the home its emitter totals, split, and heat loss', () => {
-    expect(homeLiveFields(home(), [233, null, 1558], true)).toEqual({
-      radiator_output_w: 1791,
-      ufh_output_w: 1749,
-      emitter_output_w: 3540,
-      ufh_unassigned_w: 19,
-      predicted_heat_loss_w: 3542,
-      measured_heat_loss_w: 3456,
-    })
-  })
-
-  it('leaves out what is not known', () => {
-    // No radiator reading, no manifold, no outdoor temperature.
-    expect(homeLiveFields(home({ totalRadiatorOutput: 0, totalUfhOutput: null, ufhUnassignedOutput: null, outdoorTemperature: null }), [null], true)).toEqual({})
-    // UFH alone still makes an emitter total; no room with a measured figure means no measured total.
-    expect(homeLiveFields(home({ totalRadiatorOutput: 0 }), [], false)).toEqual({
-      ufh_output_w: 1749,
-      emitter_output_w: 1749,
-      ufh_unassigned_w: 19,
-      predicted_heat_loss_w: 3542,
-    })
-  })
-
-  it('gives a room its heat input and heat loss', () => {
-    const heatLoss = { ...emptyHeatLoss(), hasPredicted: true, hasMeasured: true, predictedAtCurrent: 910, measuredPerDegree: 146, measuredAtCurrent: 1661 }
-    expect(roomLiveFields({ currentTemperature: 2168, heatLoss, ufhInput: 1486 }, [183])).toEqual({
-      radiator_input_w: 183,
-      ufh_input_w: 1486,
-      heat_input_w: 1669,
-      predicted_heat_loss_w: 910,
-      measured_heat_loss_w: 1661,
-      measured_w_per_k: 146,
-    })
-    // A radiator with no reading and no room temperature: only what is known.
-    const predictedOnly = { ...emptyHeatLoss(), hasPredicted: true }
-    expect(roomLiveFields({ currentTemperature: null, heatLoss: predictedOnly, ufhInput: null }, [null])).toEqual({})
-  })
-
-  it("gives a radiator its output and a manifold its flow", () => {
-    expect(radiatorLiveFields({ flowTemp: 3238, returnTemp: 2603, meanWaterTemperature: 2920, heatOutput: 315, ufhFlowLph: null })).toEqual({ output_w: 315 })
-    expect(radiatorLiveFields({ flowTemp: 3228, returnTemp: 2585, meanWaterTemperature: 2906, heatOutput: 1749, ufhFlowLph: 234 })).toEqual({
-      output_w: 1749,
-      ufh_flow_lph: 234,
-    })
-    expect(radiatorLiveFields({ flowTemp: null, returnTemp: null, meanWaterTemperature: null, heatOutput: null, ufhFlowLph: null })).toEqual({})
   })
 })
 
@@ -193,14 +144,17 @@ describe('InfluxDB export', () => {
     expect(e.statusJson()).toMatchObject({ points_written: 3, queued: 0, writes_failed: 0 })
   })
 
-  it('adds the live figures to live points only', async () => {
+  it('adds the same derived figures to live points and points read from the files', async () => {
     freezeAt(DAY2, 12)
     const { storage } = await tmpStorage()
     await seedDay(storage, DAY2, 2)
+    await storage.history.appendSamples(KIND_RADIATOR, 2, DAY2, { kind: KIND_RADIATOR, interval: 5, baseTs: at(DAY2) }, [{ ts: at(DAY2), row: [4000, 3500, null, null, null] }])
     const influx = fakeInflux()
-    const live = (kind: SeriesKind, id: number): LiveFields | null =>
-      kind === KIND_HOME ? { emitter_output_w: 3540 } : kind === KIND_ROOM && id === 1 ? { heat_input_w: 315 } : null
-    const e = exporter(storage, influx.fetchImpl, () => at(DAY2, 12), live)
+    const layout: Layout = {
+      rooms: [{ roomId: 1, name: 'Living room', mqttName: '', targetTemperature: 2100, heatLossPerDegree: 0, temperatureSensor: { nodeId: 7, endpointId: 1 }, radiatorIds: [2] }],
+      radiators: [{ radiatorId: 2, name: 'Bay', mqttName: '', type: 1, output: 1000, flowSensor: { nodeId: 8, endpointId: 1 }, returnSensor: { nodeId: 8, endpointId: 2 } }],
+    }
+    const e = exporter(storage, influx.fetchImpl, () => at(DAY2, 12), layout)
     await e.update({ enabled: true, url: 'http://influx:8086', org: '', bucket: 'heating', token: '' })
     await e.backfill(DAY2)
     await e.kick()
@@ -208,17 +162,24 @@ describe('InfluxDB export', () => {
     // The files have been sent up to the flush (12:00); this is the next tick.
     const t = at(DAY2, 12) + 5
     e.record(t, [
-      { kind: KIND_HOME, id: 0, row: homeRow(3500) },
-      { kind: KIND_ROOM, id: 1, row: [2128, null, 2100, null] },
+      { kind: KIND_HOME, id: 0, row: homeRow(3500, 3550, 1) },
+      { kind: KIND_ROOM, id: 1, row: [2050, null, 2100, null, null] },
+      { kind: KIND_RADIATOR, id: 2, row: [4000, 3500, null, null, null] },
     ])
     await e.kick()
 
     const lines = influx.lines()
-    // The day file's points have no live figures; the live ones do.
-    expect(lines.filter(l => l.startsWith('heating_home') && l.endsWith(` ${at(DAY2)}`))).toEqual([`heating_home heat_output_w=1000,flow_temp_c=35.5,heating_running=1i ${at(DAY2)}`])
-    expect(lines.slice(-2)).toEqual([
-      `heating_home heat_output_w=3500,emitter_output_w=3540 ${t}`,
-      `heating_room,room=Living\\ room,room_id=1 temperature_c=21.28,target_temp_c=21,heat_input_w=315 ${t}`,
+    // MWT 37.5 in a 20.5 degC room: 17 K, 245 W from 1000 W at dT 50, from the file and live alike.
+    const filed = lines.filter(l => l.endsWith(` ${at(DAY2)}`))
+    expect(filed).toContain(`heating_home heat_output_w=1000,flow_temp_c=35.5,heating_running=1i,radiator_output_w=245,emitter_output_w=245 ${at(DAY2)}`)
+    expect(filed).toContain(
+      `heating_radiator,radiator=Bay,radiator_id=2 flow_temp_c=40,return_temp_c=35,delta_t_c=5,mean_water_temp_c=37.5,room_delta_t_c=17,output_w=245 ${at(DAY2)}`,
+    )
+    expect(filed).toContain(`heating_room,room=Living\\ room,room_id=1 temperature_c=20.5,target_temp_c=21,target_delta_c=-0.5,radiator_input_w=245,heat_input_w=245 ${at(DAY2)}`)
+    expect(lines.slice(-3)).toEqual([
+      `heating_home heat_output_w=3500,flow_temp_c=35.5,heating_running=1i,radiator_output_w=245,emitter_output_w=245 ${t}`,
+      `heating_room,room=Living\\ room,room_id=1 temperature_c=20.5,target_temp_c=21,target_delta_c=-0.5,radiator_input_w=245,heat_input_w=245 ${t}`,
+      `heating_radiator,radiator=Bay,radiator_id=2 flow_temp_c=40,return_temp_c=35,delta_t_c=5,mean_water_temp_c=37.5,room_delta_t_c=17,output_w=245 ${t}`,
     ])
   })
 

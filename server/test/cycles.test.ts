@@ -12,7 +12,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { CycleDetector, CycleMode, cycleHeatIsPlausible, type CycleRun, type CycleSample } from '../src/domain/cycles.js'
-import { MCP_AUTO_MAX_POINTS, MCP_HARD_MAX_POINTS, MCP_SERIES, formatTime, parseTime, planInterval, resolveSeries } from '../src/domain/series.js'
+import { MCP_AUTO_MAX_POINTS, MCP_HARD_MAX_POINTS, MCP_SERIES, formatTime, instanceSeriesIds, parseTime, planInterval, resolveSeries } from '../src/domain/series.js'
 import { KIND_HOME, KIND_RADIATOR, KIND_ROOM } from '../src/storage/index.js'
 
 const STEP_S = 5
@@ -250,6 +250,25 @@ describe('get_series planning and series ids', () => {
     expect(resolveSeries('room_256_temp_c')).toMatchObject({ inst: 256 })
     for (const bad of ['room_01_temp_c', 'room__temp_c', 'room_+1_temp_c', 'room_1_temp_c ', 'room_1_flow_temp_c', 'radiator_3_temp_c']) {
       expect(resolveSeries(bad), bad).toBeUndefined()
+    }
+  })
+
+  it("resolves this port's recorded and derived series ids", () => {
+    expect(resolveSeries('heating_setpoint_c')).toMatchObject({ kind: KIND_HOME, field: 20, divisor: 100 })
+    expect(resolveSeries('electricity_price')).toMatchObject({ field: 25, divisor: 10000, decimals: 4 })
+    expect(resolveSeries('emitter_output_w')).toMatchObject({ kind: KIND_HOME, derived: 'emitter_output_w', needsAll: true })
+    expect(resolveSeries('system_delta_t_c')).not.toHaveProperty('needsAll')
+    expect(resolveSeries('room_3_target_temp_c')).toMatchObject({ kind: KIND_ROOM, inst: 3, field: 2, divisor: 100 })
+    expect(resolveSeries('room_3_heat_input_w')).toMatchObject({ kind: KIND_ROOM, inst: 3, derived: 'heat_input_w' })
+    expect(resolveSeries('room_3_ufh_input_w')).toMatchObject({ derived: 'ufh_input_w', recordedField: 4 })
+    // Ends in _delta_t_c too; the digits keep the two apart.
+    expect(resolveSeries('radiator_9_room_delta_t_c')).toMatchObject({ kind: KIND_RADIATOR, inst: 9, derived: 'room_delta_t_c' })
+    expect(resolveSeries('radiator_9_delta_t_c')).toMatchObject({ inst: 9, derived: 'delta_t_c' })
+    expect(resolveSeries('radiator_9_ufh_flow_lph')).toMatchObject({ derived: 'ufh_flow_lph', recordedField: 4 })
+    expect(instanceSeriesIds(KIND_RADIATOR, 9, { manifold: true })).not.toContain('radiator_9_room_delta_t_c')
+    expect(instanceSeriesIds(KIND_RADIATOR, 9)).not.toContain('radiator_9_ufh_flow_lph')
+    for (const id of [...instanceSeriesIds(KIND_ROOM, 3, { ufhShares: true }), ...instanceSeriesIds(KIND_RADIATOR, 9), ...instanceSeriesIds(KIND_RADIATOR, 9, { manifold: true })]) {
+      expect(resolveSeries(id), id).toBeDefined()
     }
   })
 })

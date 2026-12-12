@@ -28,6 +28,7 @@ import {
 import type { RadiatorRegistry, RoomRegistry } from './rooms.js'
 import type { StoredEndpoint, StoredNode, StoredRadiator, StoredRoom } from '../storage/index.js'
 import { clockIsSet, nowUnix } from '../util/time.js'
+import type { HomeExtras } from './history.js'
 
 /** Readings outside -50..100 degC (0.01 degC) are no reading: a disconnected probe reads about -80. */
 export const MIN_PLAUSIBLE_TEMPERATURE = -5000
@@ -683,6 +684,38 @@ export class Heating {
     const r = this.prices.find(c.nodeId, c.endpointId)
     if (!r || r.price === null || r.currency === null) return null
     return { price: r.price, decimalPoints: r.currency.decimalPoints, currency: r.currency.currency, tariffUnit: r.tariffUnit }
+  }
+
+  /**
+   * The heat pump's and price's readings the home history record keeps (this
+   * port only): the setpoint of its space heating Thermostat, its Water
+   * Heater's setpoint, tank temperature and heat demand (the first endpoint of
+   * each kind with a reading), its own power and the picked price.
+   */
+  homeExtras(): HomeExtras {
+    const x: HomeExtras = {}
+    const hp = this.home.config.heatPump
+    const node = hp.nodeId !== 0 ? this.nodes.find(hp.nodeId) : undefined
+    if (node) {
+      x.heatPumpPower = this.heatPump.find(node.nodeId, hp.endpointId)?.activePower ?? null
+      for (const ep of node.endpoints) {
+        const isWaterHeater = ep.deviceTypes.includes(DEVICE_TYPE_WATER_HEATER)
+        if (!isWaterHeater && !ep.deviceTypes.includes(DEVICE_TYPE_THERMOSTAT)) continue
+        const s = this.heatPump.find(node.nodeId, ep.endpointId)
+        if (!s) continue
+        if (isWaterHeater) {
+          x.dhwSetpoint ??= s.heatingSetpoint
+          x.dhwTemperature ??= s.localTemperature
+          x.dhwHeatDemand ??= s.heatDemand
+        } else {
+          x.heatingSetpoint ??= s.heatingSetpoint
+        }
+      }
+    }
+    const c = this.home.config.commodityPrice
+    const p = this.prices.find(c.nodeId, c.endpointId)
+    if (p && p.price !== null && p.currency !== null) x.priceE4 = Math.round(p.price * 10 ** (4 - p.currency.decimalPoints))
+    return x
   }
 
   private heatPumpJson(): Record<string, unknown> | null {

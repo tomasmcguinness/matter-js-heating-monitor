@@ -52,8 +52,22 @@ export function clampU16(v: number): number {
   return v
 }
 
-/** rec_home_t from the home's live readings (build_record). */
-export function homeRow(h: HomeLive): (number | null)[] {
+/** The heat pump's and the price's readings the home record keeps (this port only); each null without a reading. */
+export interface HomeExtras {
+  /** 0.01 degC. */
+  heatingSetpoint?: number | null
+  dhwSetpoint?: number | null
+  dhwTemperature?: number | null
+  /** WaterHeaterHeatSourceBitmap. */
+  dhwHeatDemand?: number | null
+  /** mW. */
+  heatPumpPower?: number | null
+  /** 0.0001 of the currency per tariff unit. */
+  priceE4?: number | null
+}
+
+/** rec_home_t from the home's live readings (build_record), then this port's columns. */
+export function homeRow(h: HomeLive, x: HomeExtras = {}): (number | null)[] {
   const r: (number | null)[] = new Array(fieldCount(KIND_HOME)).fill(null)
   if (h.heatMeterPower !== null) r[H.heatPowerW] = clampI16(h.heatMeterPower / 1000)
   if (h.electricalPower !== null) r[H.elecPowerW] = clampI16(h.electricalPower / 1000)
@@ -70,30 +84,48 @@ export function homeRow(h: HomeLive): (number | null)[] {
   if (h.outdoorHumidity !== null) r[H.outdoorHumidityC100] = clampI16(h.outdoorHumidity)
   // Null with no defrost endpoint, so a day without the flag reads as unknown, not "no defrosts".
   if (h.defrosting !== null) r[H.defrosting] = h.defrosting ? 1 : 0
+  const set = (field: number, v: number | null | undefined) => {
+    if (v !== null && v !== undefined && Number.isFinite(v)) r[field] = Math.trunc(v)
+  }
+  set(H.heatingSetpointC100, x.heatingSetpoint)
+  set(H.dhwSetpointC100, x.dhwSetpoint)
+  set(H.dhwTempC100, x.dhwTemperature)
+  set(H.dhwHeatDemand, x.dhwHeatDemand)
+  set(H.heatPumpPowerW, x.heatPumpPower === null || x.heatPumpPower === undefined ? null : x.heatPumpPower / 1000)
+  set(H.priceE4, x.priceE4)
   return r
 }
 
-/** rec_room_t: the measurement and the target it was set to; derived figures are replayed at read time. */
-export const roomRow = (temp: number | null, target: number | null = null): (number | null)[] => [
+/**
+ * rec_room_t: the measurement and the target it was set to, then (this port
+ * only) the room's UFH input; other derived figures are replayed at read time
+ * (domain/derived.ts).
+ */
+export const roomRow = (temp: number | null, target: number | null = null, ufhInput: number | null = null): (number | null)[] => [
   temp === null ? null : clampI16(temp),
   null,
   target === null ? null : clampI16(target),
   null,
+  ufhInput === null ? null : clampU16(ufhInput),
 ]
 
-export const radiatorRow = (flow: number | null, ret: number | null): (number | null)[] => [
+/** rec_radiator_t, then (this port only) a manifold's calibrated flow. */
+export const radiatorRow = (flow: number | null, ret: number | null, ufhFlow: number | null = null): (number | null)[] => [
   flow === null ? null : clampI16(flow),
   ret === null ? null : clampI16(ret),
   null,
   null,
+  ufhFlow === null ? null : clampU16(ufhFlow),
 ]
 
 export interface Sources {
   home(): HomeLive
-  /** [roomId, temperature, target] for every room; temperature null when it has no sensor or no reading. */
-  rooms(): [number, number | null, number | null][]
-  /** [radiatorId, flow, return] for every radiator. */
-  radiators(): [number, number | null, number | null][]
+  /** The heat pump's and price's readings for the home record. */
+  homeExtras?(): HomeExtras
+  /** [roomId, temperature, target, UFH input] for every room; temperature null when it has no sensor or no reading. */
+  rooms(): [number, number | null, number | null, (number | null)?][]
+  /** [radiatorId, flow, return, UFH flow] for every radiator. */
+  radiators(): [number, number | null, number | null, (number | null)?][]
 }
 
 /** One series' record from a tick: what is appended to its day file. */
@@ -197,9 +229,9 @@ export class HistoryLogger {
       this.#pending.push({ kind, id, baseTs, ts: now, row })
       records.push({ kind, id, row })
     }
-    push(KIND_HOME, 0, homeRow(this.sources.home()))
-    for (const [id, t, target] of this.sources.rooms()) push(KIND_ROOM, id, roomRow(t, target))
-    for (const [id, f, r] of this.sources.radiators()) push(KIND_RADIATOR, id, radiatorRow(f, r))
+    push(KIND_HOME, 0, homeRow(this.sources.home(), this.sources.homeExtras?.()))
+    for (const [id, t, target, ufh] of this.sources.rooms()) push(KIND_ROOM, id, roomRow(t, target, ufh ?? null))
+    for (const [id, f, r, ufh] of this.sources.radiators()) push(KIND_RADIATOR, id, radiatorRow(f, r, ufh ?? null))
     for (const fn of this.onSample) fn(now, this.#interval)
     for (const fn of this.onRecord) {
       try {

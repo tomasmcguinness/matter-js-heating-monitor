@@ -403,9 +403,19 @@ export const FIELDS: Record<SeriesKind, readonly string[]> = {
     'reserved5',
     'reserved6',
     'reserved7',
+    // This port only, after the firmware's columns so its reserved ones stay
+    // free (README, "Differences from the firmware"). Days recorded before read
+    // back with them null.
+    'heatingSetpointC100',
+    'dhwSetpointC100',
+    'dhwTempC100',
+    'dhwHeatDemand',
+    'heatPumpPowerW',
+    'priceE4',
   ],
-  [KIND_ROOM]: ['currentTempC100', 'reserved0', 'targetTempC100', 'reserved2'],
-  [KIND_RADIATOR]: ['flowTempC100', 'returnTempC100', 'reserved0', 'reserved1'],
+  // This port only: the fifth column.
+  [KIND_ROOM]: ['currentTempC100', 'reserved0', 'targetTempC100', 'reserved2', 'ufhInputW'],
+  [KIND_RADIATOR]: ['flowTempC100', 'returnTempC100', 'reserved0', 'reserved1', 'ufhFlowLph'],
   [KIND_WEATHER]: [
     'tempC100',
     'humidityC100',
@@ -442,6 +452,17 @@ export const H = {
   heatingRunning: 11,
   outdoorHumidityC100: 12,
   defrosting: 14,
+  /** The heat pump's space heating Thermostat OccupiedHeatingSetpoint, 0.01 degC. */
+  heatingSetpointC100: 20,
+  /** Its Water Heater's OccupiedHeatingSetpoint and LocalTemperature (the tank), 0.01 degC. */
+  dhwSetpointC100: 21,
+  dhwTempC100: 22,
+  /** WaterHeaterManagement HeatDemand: a WaterHeaterHeatSourceBitmap (1, 2 immersion; 4 heat pump; 8 boiler; 16 other). */
+  dhwHeatDemand: 23,
+  /** The heat pump's own ActivePower, W. */
+  heatPumpPowerW: 24,
+  /** The picked commodity price per tariff unit (kWh), in 0.0001 of the currency. Can be negative. */
+  priceE4: 25,
 } as const
 
 /** Weather record field positions. Radiation is the mean, and precipitation the sum, over the slot before the time. */
@@ -472,6 +493,16 @@ export const W = {
 export const R = {
   currentTempC100: 0,
   targetTempC100: 2,
+  /** The room's share of the UFH manifolds' output, W; null with no shares or one unknown. */
+  ufhInputW: 4,
+} as const
+
+/** Radiator record field positions. */
+export const RAD = {
+  flowTempC100: 0,
+  returnTempC100: 1,
+  /** A UFH manifold's calibrated flow, l/h; null for a radiator. */
+  ufhFlowLph: 4,
 } as const
 
 export const fieldCount = (kind: SeriesKind): number => FIELDS[kind].length

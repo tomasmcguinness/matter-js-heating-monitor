@@ -142,12 +142,23 @@ export function ufhManifoldOutput(input: {
   heatingKnown: boolean
   /** Space heating: heating, not hot water, not defrosting. */
   spaceHeating: boolean
+  /**
+   * The manifold's flow as recorded at the time (history replay), used in place
+   * of the calibration, which may have changed since.
+   */
+  recordedFlowLph?: number | null
 }): { flowLph: number | null; heatOutput: number | null } {
   const { radiator, flowTemp, returnTemp, heatMeterFlow } = input
-  if (heatMeterFlow === null || !input.heatingKnown || !ufhIsCalibrated(radiator) || flowTemp === null || returnTemp === null) {
+  const recorded = input.recordedFlowLph ?? null
+  if (
+    (recorded === null && (heatMeterFlow === null || !ufhIsCalibrated(radiator))) ||
+    !input.heatingKnown ||
+    flowTemp === null ||
+    returnTemp === null
+  ) {
     return { flowLph: null, heatOutput: null }
   }
-  let flow = ufhFlowAt(radiator, heatMeterFlow) ?? 0
+  let flow = recorded ?? ufhFlowAt(radiator, heatMeterFlow!) ?? 0
   if (flow > 0xffff) flow = 0xffff
   const delta = Math.abs(flowTemp - returnTemp)
   let output = 0

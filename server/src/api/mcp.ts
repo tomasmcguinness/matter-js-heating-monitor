@@ -16,7 +16,8 @@ import type { Monitor } from '../monitor.js'
 import { VERSION } from '../monitor.js'
 import { KIND_HOME, KIND_RADIATOR, KIND_ROOM, H, type SeriesDay, type SeriesKind } from '../storage/index.js'
 import { CycleDetector, cycleModeName, type CycleOptions, type CycleRun, type CycleSample, type CycleSummary } from '../domain/cycles.js'
-import { MCP_HARD_MAX_POINTS, MCP_SERIES, formatTime, parseTime, planInterval, resolveSeries, type SeriesRef } from '../domain/series.js'
+import { MCP_HARD_MAX_POINTS, MCP_SERIES, formatTime, instanceSeriesIds, parseTime, planInterval, resolveSeries, type SeriesRef } from '../domain/series.js'
+import { deriveTick, fieldsOf, type Layout, type Row, type Tick } from '../domain/derived.js'
 import { addDays, dayStart, localDate } from '../util/time.js'
 import TOOLS from './mcpTools.json' with { type: 'json' }
 
@@ -38,7 +39,8 @@ const LOCAL_ZONE_PLACEHOLDER = '{{LOCAL_ZONE}}'
 const INSTRUCTIONS =
   "Read-only access to a home heat pump monitor's recorded history: heat and electrical power, flow, return, " +
   'outdoor and indoor temperatures, outdoor humidity, flow rate and operating mode, sampled every few seconds, plus each ' +
-  "room's temperature and each radiator's flow and return. Use summarise_cycles for cycling and COP questions " +
+  "room's temperature and each radiator's flow and return, and series derived from them: temperature differences, " +
+  "radiator and UFH output, each room's heat input and heat loss, and the electricity cost. Use summarise_cycles for cycling and COP questions " +
   'and compare_periods for before/after comparisons; get_series is for plotting or inspecting a stretch ' +
   'directly; list_rooms names the rooms and radiators.'
 
@@ -95,6 +97,92 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
       }
     }
     return stats
+  }
+
+  /**
+   * Calls `cb` for every recorded slot of any of `sources` with start <= ts <
+   * end, in time order, with every source's record at that slot (scanSeries
+   * across several series, for the derived ones).
+   */
+  async function scanTicks(
+    sources: { kind: SeriesKind; inst: number }[],
+    start: number,
+    end: number,
+    cb: (ts: number, tick: Tick) => void,
+  ): Promise<number> {
+    let files = 0
+    let nextTs = start
+    for (let date = localDate(start > 86400 ? start - 86400 : start); dayStart(date) < end + 86400; date = addDays(date, 1)) {
+      const days: { kind: SeriesKind; inst: number; day: SeriesDay }[] = []
+      for (const src of sources) {
+        const day = await store.readDay(src.kind, src.inst, date)
+        if (!day || day.interval <= 0) continue
+        files++
+        days.push({ ...src, day })
+      }
+      const times = new Set<number>()
+      for (const { day } of days) {
+        let slot = nextTs > day.baseTs ? Math.ceil((nextTs - day.baseTs) / day.interval) : 0
+        for (; slot < day.rows.length; slot++) {
+          const ts = day.baseTs + slot * day.interval
+          if (ts >= end) break
+          times.add(ts)
+        }
+      }
+      for (const ts of [...times].sort((a, b) => a - b)) {
+        const tick: Tick = { home: null, rooms: new Map(), radiators: new Map() }
+        for (const { kind, inst, day } of days) {
+          const i = (ts - day.baseTs) / day.interval
+          const row: Row | undefined = Number.isInteger(i) && i >= 0 ? day.rows[i] : undefined
+          if (!row) continue
+          if (kind === KIND_HOME) tick.home = row
+          else if (kind === KIND_ROOM) tick.rooms.set(inst, row)
+          else if (kind === KIND_RADIATOR) tick.radiators.set(inst, row)
+        }
+        cb(ts, tick)
+        nextTs = ts + 1
+      }
+    }
+    return files
+  }
+
+  /**
+   * What the derived series in `refs` are worked out from: the series to read
+   * and the rooms and emitters to work them out against. A home total needs
+   * them all; a room its radiators and the manifolds it shares; a radiator its
+   * room; every one the home's record, for the heating state.
+   */
+  function derivedNeeds(refs: SeriesRef[]): { sources: { kind: SeriesKind; inst: number }[]; layout: Layout } {
+    const rooms = new Set<number>()
+    const radiators = new Set<number>()
+    const allRooms = monitor.rooms.all
+    const allRadiators = monitor.radiators.all
+    for (const r of refs) {
+      if (r.kind === KIND_HOME) {
+        if (r.needsAll) {
+          for (const x of allRooms) rooms.add(x.roomId)
+          for (const x of allRadiators) radiators.add(x.radiatorId)
+        }
+      } else if (r.kind === KIND_ROOM) {
+        rooms.add(r.inst)
+        const room = allRooms.find(x => x.roomId === r.inst)
+        for (const id of room?.radiatorIds ?? []) radiators.add(id)
+        for (const share of room?.ufhShares ?? []) radiators.add(share.emitterId)
+      } else if (r.kind === KIND_RADIATOR) {
+        radiators.add(r.inst)
+        if (r.derived) {
+          const room = allRooms.find(x => x.radiatorIds.includes(r.inst))
+          if (room) rooms.add(room.roomId)
+        }
+      }
+    }
+    const sources: { kind: SeriesKind; inst: number }[] = [{ kind: KIND_HOME, inst: 0 }]
+    for (const id of rooms) sources.push({ kind: KIND_ROOM, inst: id })
+    for (const id of radiators) sources.push({ kind: KIND_RADIATOR, inst: id })
+    return {
+      sources,
+      layout: { rooms: allRooms.filter(x => rooms.has(x.roomId)), radiators: allRadiators.filter(x => radiators.has(x.radiatorId)) },
+    }
   }
 
   /** The sampling interval of the first home day file in a range, or 0. */
@@ -195,7 +283,7 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
       const r = radiators.find(x => x.radiatorId === id)!
       return (
         `{"id":${id},"name":${str(r.name)},"rated_output_w_dt50":${r.output},` +
-        `"series":["radiator_${id}_flow_temp_c","radiator_${id}_return_temp_c"]${await recordedDays(KIND_RADIATOR, id)}}`
+        `"series":${JSON.stringify(instanceSeriesIds(KIND_RADIATOR, id))}${await recordedDays(KIND_RADIATOR, id)}}`
       )
     }
     // A manifold's probes are recorded like a radiator's.
@@ -212,7 +300,7 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
       )
       return (
         `{"id":${r.radiatorId},"name":${str(r.name)},"calibration_points":[${points.join(',')}]` +
-        `,"series":["radiator_${r.radiatorId}_flow_temp_c","radiator_${r.radiatorId}_return_temp_c"]${await recordedDays(KIND_RADIATOR, r.radiatorId)}}`
+        `,"series":${JSON.stringify(instanceSeriesIds(KIND_RADIATOR, r.radiatorId, { manifold: true }))}${await recordedDays(KIND_RADIATOR, r.radiatorId)}}`
       )
     }
     const rooms: string[] = []
@@ -225,7 +313,7 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
       }
       rooms.push(
         `{"id":${room.roomId},"name":${str(room.name)},"target_temp_c":${(room.targetTemperature / 100).toFixed(2)},` +
-          `"predicted_heat_loss_w_per_c":${room.heatLossPerDegree},"series":["room_${room.roomId}_temp_c"]` +
+          `"predicted_heat_loss_w_per_c":${room.heatLossPerDegree},"series":${JSON.stringify(instanceSeriesIds(KIND_ROOM, room.roomId, { ufhShares: !!room.ufhShares?.length }))}` +
           `${await recordedDays(KIND_ROOM, room.roomId)},"radiators":[${rads.join(',')}],"ufh_shares":[` +
           (room.ufhShares ?? []).map(s => `{"manifold_id":${s.emitterId},"pct":${s.pct}}`).join(',') +
           ']}',
@@ -270,8 +358,11 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
       refs.push(found)
     }
 
-    // The sources to scan: the home and each room or radiator, once each.
-    const sources: { kind: SeriesKind; inst: number }[] = []
+    // The sources to scan: the home and each room or radiator, once each. A
+    // derived series also reads what it is worked out from.
+    const anyDerived = refs.some(r => r.derived)
+    const needs = anyDerived ? derivedNeeds(refs) : null
+    const sources: { kind: SeriesKind; inst: number }[] = needs ? needs.sources : []
     for (const r of refs) if (!sources.some(s => s.kind === r.kind && s.inst === r.inst)) sources.push({ kind: r.kind, inst: r.inst })
     const days = Math.floor((end - start + 86399) / 86400) + 1
     const instances = sources.filter(s => s.kind !== KIND_HOME).length
@@ -303,26 +394,42 @@ export function registerMcp(app: FastifyInstance, monitor: Monitor): void {
     const acc = refs.map(() => new Float64Array(buckets))
     const count = refs.map(() => new Uint32Array(buckets))
 
+    const add = (s: number, b: number, value: number | null | undefined) => {
+      if (value === null || value === undefined) return
+      const a = acc[s]
+      if (count[s][b] === 0 || aggregation === 'last') a[b] = value // samples arrive in time order
+      else if (aggregation === 'mean') a[b] += value
+      else if (aggregation === 'max') a[b] = Math.max(a[b], value)
+      else a[b] = Math.min(a[b], value)
+      count[s][b]++
+    }
+
     // Buckets come from the timestamp, so sources whose files start at
     // different slots still line up.
     let files = 0
-    for (const src of sources) {
-      const cols = refs.map((r, i) => (r.kind === src.kind && r.inst === src.inst ? i : -1)).filter(i => i >= 0)
-      const stats = await scanSeries(src.kind, src.inst, start, end, (ts, _interval, row) => {
+    if (needs) {
+      files = await scanTicks(sources, start, end, (ts, tick) => {
         const b = Math.floor((ts - start) / interval)
         if (b >= buckets) return
-        for (const s of cols) {
-          const value = row[refs[s].field]
-          if (value === null || value === undefined) continue
-          const a = acc[s]
-          if (count[s][b] === 0 || aggregation === 'last') a[b] = value // samples arrive in time order
-          else if (aggregation === 'mean') a[b] += value
-          else if (aggregation === 'max') a[b] = Math.max(a[b], value)
-          else a[b] = Math.min(a[b], value)
-          count[s][b]++
-        }
+        const derived = deriveTick(tick, needs.layout)
+        refs.forEach((r, s) => {
+          const row = r.kind === KIND_HOME ? tick.home : (r.kind === KIND_ROOM ? tick.rooms : tick.radiators).get(r.inst)
+          if (!r.derived) return add(s, b, row?.[r.field])
+          // A recorded value is in the record; derived.ts leaves it out of its figures.
+          const recorded = r.recordedField !== undefined ? row?.[r.recordedField] : null
+          add(s, b, recorded ?? fieldsOf(derived, r.kind, r.inst)?.[r.derived])
+        })
       })
-      files += stats.files
+    } else {
+      for (const src of sources) {
+        const cols = refs.map((r, i) => (r.kind === src.kind && r.inst === src.inst ? i : -1)).filter(i => i >= 0)
+        const stats = await scanSeries(src.kind, src.inst, start, end, (ts, _interval, row) => {
+          const b = Math.floor((ts - start) / interval)
+          if (b >= buckets) return
+          for (const s of cols) add(s, b, row[refs[s].field])
+        })
+        files += stats.files
+      }
     }
 
     const timestamps: string[] = []

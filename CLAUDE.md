@@ -57,7 +57,8 @@ This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32
 - A sample every `loggingIntervalSeconds` (default 5), flushed every 60 s. An interval change applies from the next local midnight.
 - A day file keeps its own header. Samples are placed by timestamp against it, and gaps are padded with null rows. A file is append-only.
 - `/api/history` returns bucket means (`points`: default 500, max 2000, 0 = all), with energy integrated over every slot so totals don't depend on resolution.
-- The home record has the firmware's 20 version-3 fields (outdoor humidity is field 12, defrosting field 14); rooms record their target in field 2. Rows shorter than `FIELDS` (days written before) read back padded with null, so a missing defrost flag means unknown, not "no defrost".
+- The home record has the firmware's 20 version-3 fields (outdoor humidity is field 12, defrosting field 14); rooms record their target in field 2. This port appends its own after them, never in the firmware's reserved ones (which SD imports hold as 0): the home's heat pump setpoints, tank, heat demand, power and price (20-25), a room's UFH input and a manifold's flow (field 4). Rows shorter than `FIELDS` (days written before) read back padded with null, so a missing defrost flag means unknown, not "no defrost".
+- `domain/derived.ts` works out ΔT, emitter output, heat input, heat loss and running cost from one tick's records. The InfluxDB export uses it for live points and file points alike, so a backfill is complete.
 - Completed days' COP and defrost totals are cached; today's are worked out live. Bump `TOTALS_VERSION` when a day's summary changes.
 - `domain/comfort.ts` (time at target per room per day) and `domain/balance.ts` (heat meter vs emitters, 10-minute local buckets, space heating only) port `history_comfort.c` and `heat_balance*.{h,cpp}`. `test/ufh.test.ts` ports their host tests; keep them in step.
 
@@ -65,6 +66,7 @@ This is a Node.js/TypeScript port of the ESP32-S3 heating monitor (`matter-esp32
 
 - It is hand-rolled stateless JSON-RPC, like the firmware's `mcp_server.c`, not an SDK. Tool definitions are `api/mcpTools.json`, copied from the firmware's `mcp_tools.json`, with `{{LOCAL_ZONE}}` replaced.
 - Tool results are one text item of JSON written with the firmware's fixed-decimal formatting. Error wording and limits match: 31 days per call, 124 room-or-radiator days, 1000 auto and 5000 maximum points.
+- `series.ts` also lists this port's extra history columns and the derived series (`domain/derived.ts`); `get_series` works those out per tick (`scanTicks`, `derivedNeeds`), reading only the rooms and radiators each one needs. The tool descriptions differ from the firmware's to match.
 - `cycles.ts` is a line-for-line port of `mcp_cycles.c`, and `test/cycles.test.ts` ports `test_host/test_mcp.c`. Keep the two in step.
 
 ### Conventions

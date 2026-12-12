@@ -172,7 +172,7 @@ describe('SD card import', () => {
       buckets: [{ start: at(DATE), countedSeconds: 590, unknownSeconds: 10, heatMeterWh: 1000, radiatorsWh: 700, ufhWh: 250 }],
     })
     expect((await storage.history.readDay(KIND_ROOM, 3, DATE))!.rows[0][0]).toBe(2050)
-    expect((await storage.history.readDay(KIND_RADIATOR, 2, DATE))!.rows[0]).toEqual([4000, 3500, 0, 0])
+    expect((await storage.history.readDay(KIND_RADIATOR, 2, DATE))!.rows[0]).toEqual([4000, 3500, 0, 0, null])
     expect(await storage.subscriptions.read(DATE)).toHaveLength(1)
 
     expect(await importDirs(storage, [card])).toEqual({ days: 0, sublog: 0, balance: 0, kept: 5, bad: 1 })

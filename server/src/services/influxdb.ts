@@ -6,14 +6,14 @@
 // and 3 through their v2 compatibility endpoints):
 //
 //   heating_home                                   heat_output_w, electrical_input_w, flow_temp_c, ...
-//   heating_room,room=<name>,room_id=<id>          temperature_c, target_temp_c
-//   heating_radiator,radiator=<name>,radiator_id=<id>  flow_temp_c, return_temp_c
+//   heating_room,room=<name>,room_id=<id>          temperature_c, target_temp_c, ufh_input_w
+//   heating_radiator,radiator=<name>,radiator_id=<id>  flow_temp_c, return_temp_c, ufh_flow_lph
 //
-// Live points also carry the figures worked out from the readings and not
-// recorded in the history (emitter output, heat input, heat loss; see
-// homeLiveFields and friends). Points read back from the files lack them, so
-// those fields cover only the stretches sent live. Writing a file point over a
-// live one keeps them: InfluxDB merges a point's fields.
+// Every point also carries the figures worked out from its tick -- every
+// series' record at that instant (domain/derived.ts): delta T and mean water
+// temperatures, emitter output, heat input, heat loss and the running cost.
+// They are worked out the same way for a point sent live and one read back
+// from the files, so a stretch filled in later is complete.
 //   heating_weather                                temperature_c, wind_speed_ms, solar_radiation_wm2, ... (Open-Meteo)
 //   heating_sun                                    sunrise, sunset, daylight_s: one point per local day, at its midnight
 //
@@ -41,15 +41,17 @@ import {
   KIND_ROOM,
   KIND_WEATHER,
   R,
+  RAD,
   type ConfigStore,
   type HistoryStore,
   type InfluxDbCursor,
   type InfluxDbSettings,
+  type SeriesDay,
   type SeriesKind,
 } from '../storage/index.js'
 import type { HomeLive } from '../domain/home.js'
-import type { RadiatorLive, RoomLive } from '../domain/rooms.js'
-import { homeRow, type SampledRecord } from '../domain/history.js'
+import { homeRow, type HomeExtras, type SampledRecord } from '../domain/history.js'
+import { deriveTick, fieldsOf, type Derived, type Fields, type Layout, type Row, type Tick } from '../domain/derived.js'
 import { WEATHER_FIELDS } from '../domain/weather.js'
 import { sunTimes, type SunTimes } from '../domain/sun.js'
 import { addDays, clockIsSet, dayStart, isValidDate, localDate, nowUnix } from '../util/time.js'
@@ -87,6 +89,8 @@ interface FieldDef {
   divisor: number
   /** Written as an integer 0/1. */
   flag?: boolean
+  /** Written as an integer (a bitmap). */
+  integer?: boolean
 }
 
 /** Named as the MCP series are. */
@@ -105,65 +109,26 @@ const HOME_FIELDS: readonly FieldDef[] = [
   { field: H.heatingRunning, name: 'heating_running', divisor: 1, flag: true },
   { field: H.dhwRunning, name: 'dhw_running', divisor: 1, flag: true },
   { field: H.defrosting, name: 'defrosting', divisor: 1, flag: true },
+  { field: H.heatingSetpointC100, name: 'heating_setpoint_c', divisor: 100 },
+  { field: H.dhwSetpointC100, name: 'dhw_setpoint_c', divisor: 100 },
+  { field: H.dhwTempC100, name: 'dhw_temp_c', divisor: 100 },
+  { field: H.dhwHeatDemand, name: 'dhw_heat_demand', divisor: 1, integer: true },
+  { field: H.heatPumpPowerW, name: 'heat_pump_power_w', divisor: 1 },
+  { field: H.priceE4, name: 'electricity_price', divisor: 10000 },
 ]
 const ROOM_FIELDS: readonly FieldDef[] = [
   { field: R.currentTempC100, name: 'temperature_c', divisor: 100 },
   { field: R.targetTempC100, name: 'target_temp_c', divisor: 100 },
+  { field: R.ufhInputW, name: 'ufh_input_w', divisor: 1 },
 ]
 const RADIATOR_FIELDS: readonly FieldDef[] = [
-  { field: 0, name: 'flow_temp_c', divisor: 100 },
-  { field: 1, name: 'return_temp_c', divisor: 100 },
+  { field: RAD.flowTempC100, name: 'flow_temp_c', divisor: 100 },
+  { field: RAD.returnTempC100, name: 'return_temp_c', divisor: 100 },
+  { field: RAD.ufhFlowLph, name: 'ufh_flow_lph', divisor: 1 },
 ]
 
 /** Line protocol tag value: commas, equals signs and spaces escaped; no backslashes or line breaks. */
 const escapeTag = (v: string) => v.replace(/[\r\n]+/g, ' ').replace(/\\/g, '/').replace(/([,= ])/g, '\\$1')
-
-/** Figures worked out live, by field name, in plain units; an absent figure is left out. */
-export type LiveFields = Record<string, number>
-
-/**
- * The home's emitter totals and heat loss, as /api/home gives them. The totals
- * add up what is known: an emitter with no reading is left out of them.
- * `radiatorOutputs` are the radiators' outputs (not the manifolds').
- */
-export function homeLiveFields(h: HomeLive, radiatorOutputs: (number | null)[], anyRoomMeasured: boolean): LiveFields {
-  const f: LiveFields = {}
-  const radiators = radiatorOutputs.some(o => o !== null) ? h.totalRadiatorOutput : null
-  if (radiators !== null) f.radiator_output_w = radiators
-  if (h.totalUfhOutput !== null) f.ufh_output_w = h.totalUfhOutput
-  if (radiators !== null || h.totalUfhOutput !== null) f.emitter_output_w = (radiators ?? 0) + (h.totalUfhOutput ?? 0)
-  if (h.ufhUnassignedOutput !== null) f.ufh_unassigned_w = h.ufhUnassignedOutput
-  if (h.outdoorTemperature !== null) {
-    f.predicted_heat_loss_w = h.totalPredictedHeatLossAtCurrentTemperature
-    if (anyRoomMeasured) f.measured_heat_loss_w = h.totalMeasuredHeatLossAtCurrentTemperature
-  }
-  return f
-}
-
-/** A room's heat input (as /api/rooms) and its heat loss at its current temperature. */
-export function roomLiveFields(l: RoomLive, radiatorOutputs: (number | null)[]): LiveFields {
-  const f: LiveFields = {}
-  const known = radiatorOutputs.filter((o): o is number => o !== null)
-  const radiators = known.length ? known.reduce((a, b) => a + b, 0) : null
-  if (radiators !== null) f.radiator_input_w = radiators
-  if (l.ufhInput !== null) f.ufh_input_w = l.ufhInput
-  if (radiators !== null || l.ufhInput !== null) f.heat_input_w = (radiators ?? 0) + (l.ufhInput ?? 0)
-  const hl = l.heatLoss
-  if (hl.hasPredicted && l.currentTemperature !== null) f.predicted_heat_loss_w = hl.predictedAtCurrent
-  if (hl.hasMeasured) {
-    f.measured_heat_loss_w = hl.measuredAtCurrent
-    f.measured_w_per_k = hl.measuredPerDegree
-  }
-  return f
-}
-
-/** A radiator's or manifold's output, and a manifold's flow. */
-export function radiatorLiveFields(l: RadiatorLive): LiveFields {
-  const f: LiveFields = {}
-  if (l.heatOutput !== null) f.output_w = l.heatOutput
-  if (l.ufhFlowLph !== null) f.ufh_flow_lph = l.ufhFlowLph
-  return f
-}
 
 /** One record as a line of line protocol at unix second `ts`, or null when it holds no reading. */
 export function lineFor(
@@ -172,7 +137,7 @@ export function lineFor(
   name: string | null,
   ts: number,
   row: (number | null)[],
-  live?: LiveFields | null,
+  derived?: Fields | null,
 ): string | null {
   let head: string
   let defs: readonly FieldDef[]
@@ -194,9 +159,9 @@ export function lineFor(
   for (const d of defs) {
     const v = row[d.field]
     if (v === null || v === undefined) continue
-    fields.push(d.flag ? `${d.name}=${v ? 1 : 0}i` : `${d.name}=${v / d.divisor}`)
+    fields.push(d.flag ? `${d.name}=${v ? 1 : 0}i` : d.integer ? `${d.name}=${Math.trunc(v)}i` : `${d.name}=${v / d.divisor}`)
   }
-  for (const [k, v] of Object.entries(live ?? {})) if (Number.isFinite(v)) fields.push(`${k}=${v}`)
+  for (const [k, v] of Object.entries(derived ?? {})) if (Number.isFinite(v)) fields.push(`${k}=${v}`)
   return fields.length ? `${head} ${fields.join(',')} ${ts}` : null
 }
 
@@ -227,13 +192,18 @@ export interface InfluxDbSources {
   /** A room's or radiator's current name, for its tag. */
   name(kind: SeriesKind, id: number): string | null
   home(): HomeLive
-  /** The figures worked out live for a series (homeLiveFields and friends), or null. */
-  live?(kind: SeriesKind, id: number): LiveFields | null
+  homeExtras?(): HomeExtras
+  /** The rooms and emitters as configured now, which the derived figures are worked out against. */
+  layout?(): Layout
   /** The weather location, for the sun's daily times. */
   weatherLocation(): { latitude: number; longitude: number } | null
 }
 
 type Outcome = 'ok' | 'rejected' | 'failed'
+
+const NO_LAYOUT: Layout = { rooms: [], radiators: [] }
+
+const derivedFor = fieldsOf
 
 export class InfluxDbExporter {
   #config: InfluxDbSettings = { ...DEFAULT_INFLUXDB }
@@ -374,10 +344,17 @@ export class InfluxDbExporter {
   /** HistoryLogger.onRecord: queue a tick's records. */
   record(now: number, records: SampledRecord[]): void {
     if (!this.#active()) return
+    const tick: Tick = { home: null, rooms: new Map(), radiators: new Map() }
+    for (const r of records) {
+      if (r.kind === KIND_HOME) tick.home = r.row
+      else if (r.kind === KIND_ROOM) tick.rooms.set(r.id, r.row)
+      else if (r.kind === KIND_RADIATOR) tick.radiators.set(r.id, r.row)
+    }
+    const derived = this.#derive(tick)
     const lines: string[] = []
     for (const r of records) {
       const name = r.kind === KIND_HOME ? null : this.sources.name(r.kind, r.id)
-      const line = lineFor(r.kind, r.id, name, now, r.row, this.sources.live?.(r.kind, r.id))
+      const line = lineFor(r.kind, r.id, name, now, r.row, derivedFor(derived, r.kind, r.id))
       if (line) lines.push(line)
     }
     if (!lines.length) return
@@ -530,26 +507,48 @@ export class InfluxDbExporter {
     const h = this.sources.history
     const series: [SeriesKind, number][] = [[KIND_HOME, 0]]
     for (const kind of [KIND_ROOM, KIND_RADIATOR] as const) for (const id of await h.listIds(kind)) series.push([kind, id])
+    // Every series' day, so each slot's figures can be worked out from all of them.
+    const days: { kind: SeriesKind; id: number; name: string | null; day: SeriesDay }[] = []
     for (const [kind, id] of series) {
       const day = await h.readDay(kind, id, date)
-      if (!day) continue
-      const name = kind === KIND_HOME ? null : this.sources.name(kind, id)
-      let lines: string[] = []
+      if (day) days.push({ kind, id, name: kind === KIND_HOME ? null : this.sources.name(kind, id), day })
+    }
+    const rowAt = (d: SeriesDay, ts: number): Row | undefined => {
+      const i = (ts - d.baseTs) / d.interval
+      return Number.isInteger(i) && i >= 0 ? d.rows[i] : undefined
+    }
+    const times = new Set<number>()
+    for (const { day } of days) {
       for (let i = 0; i < day.rows.length; i++) {
         const ts = day.baseTs + i * day.interval
-        if (ts < from || ts > upTo) continue
-        const line = lineFor(kind, id, name, ts, day.rows[i])
-        if (!line) continue
-        lines.push(line)
-        if (lines.length >= BATCH_LINES) {
-          if ((await this.#write(lines)) === 'failed') return false
-          if (generation !== this.#generation) return true
-          lines = []
-        }
+        if (ts >= from && ts <= upTo) times.add(ts)
       }
-      if (lines.length && (await this.#write(lines)) === 'failed') return false
-      if (generation !== this.#generation) return true
     }
+    let lines: string[] = []
+    for (const ts of [...times].sort((a, b) => a - b)) {
+      const tick: Tick = { home: null, rooms: new Map(), radiators: new Map() }
+      for (const d of days) {
+        const row = rowAt(d.day, ts)
+        if (!row) continue
+        if (d.kind === KIND_HOME) tick.home = row
+        else if (d.kind === KIND_ROOM) tick.rooms.set(d.id, row)
+        else tick.radiators.set(d.id, row)
+      }
+      const derived = this.#derive(tick)
+      for (const d of days) {
+        const row = rowAt(d.day, ts)
+        if (!row) continue
+        const line = lineFor(d.kind, d.id, d.name, ts, row, derivedFor(derived, d.kind, d.id))
+        if (line) lines.push(line)
+      }
+      if (lines.length >= BATCH_LINES) {
+        if ((await this.#write(lines)) === 'failed') return false
+        if (generation !== this.#generation) return true
+        lines = []
+      }
+    }
+    if (lines.length && (await this.#write(lines)) === 'failed') return false
+    if (generation !== this.#generation) return true
     await this.#saveCursor(upTo)
     return true
   }
@@ -583,6 +582,10 @@ export class InfluxDbExporter {
     }
     if (dates.length) await this.#saveCursor(this.#cursor)
     return true
+  }
+
+  #derive(tick: Tick): Derived {
+    return deriveTick(tick, this.sources.layout?.() ?? NO_LAYOUT)
   }
 
   async #saveCursor(ts: number): Promise<void> {
@@ -647,7 +650,8 @@ export class InfluxDbExporter {
     if (this.#testing) return fail('A test is already in progress')
     if (!clockIsSet()) return fail('The clock has not been set yet')
     const ts = nowUnix()
-    const line = lineFor(KIND_HOME, 0, null, ts, homeRow(this.sources.home()), this.sources.live?.(KIND_HOME, 0))
+    const row = homeRow(this.sources.home(), this.sources.homeExtras?.())
+    const line = lineFor(KIND_HOME, 0, null, ts, row, deriveTick({ home: row, rooms: new Map(), radiators: new Map() }, NO_LAYOUT).home)
     if (!line) return fail('There are no readings to send')
     this.#testing = true
     try {

@@ -7,7 +7,7 @@ import type { FastifyInstance } from 'fastify'
 import type { HeatingConfig } from '../src/config.js'
 import { Monitor } from '../src/monitor.js'
 import { buildServer } from '../src/api/http.js'
-import { H, KIND_HOME, fieldCount } from '../src/storage/index.js'
+import { H, KIND_HOME, KIND_RADIATOR, KIND_ROOM, fieldCount } from '../src/storage/index.js'
 import { sunTimes } from '../src/domain/sun.js'
 import { at, freezeAt, tmpDir } from './helpers.js'
 
@@ -255,6 +255,67 @@ describe('MCP', () => {
 
     r = await app.inject({ method: 'POST', url: '/mcp', ...rpc('tools/call', { name: 'list_series' }) })
     expect(toolText(r)).toMatchObject({ native_interval_seconds: 5, earliest: '2026-01-15T00:00:00+00:00', latest: '2026-01-16T00:00:00+00:00' })
+  })
+
+  it('works out derived series from the recorded samples, and lists them per room and radiator', async () => {
+    freezeAt('2026-01-16')
+    const s = await seeded()
+    const { app, monitor } = s
+    const none = { nodeId: 0, endpointId: 0 }
+    const rad = await monitor.radiators.add({ name: 'Bay', mqttName: '', type: 1, output: 1000, flowSensor: none, returnSensor: none })
+    const room = await monitor.rooms.add({
+      name: 'Living room',
+      mqttName: '',
+      targetTemperature: 2100,
+      heatLossPerDegree: 150,
+      temperatureSensor: { nodeId: 7, endpointId: 1 },
+      radiatorIds: [rad.radiatorId],
+    })
+    const base = at('2026-01-15')
+    const day = await monitor.storage.history.readDay(KIND_HOME, 0, '2026-01-15')
+    for (const row of day!.rows) {
+      row[H.heatPumpPowerW] = row[H.heatingRunning] === 1 ? 650 : 0
+      row[H.priceE4] = 2500
+    }
+    await monitor.storage.history.putDay(0, '2026-01-15', day!)
+    const flat = (row: (number | null)[]) => ({ interval: 5, baseTs: base, rows: Array.from({ length: 17280 }, () => [...row]) })
+    await monitor.storage.history.putDay(room.roomId, '2026-01-15', { kind: KIND_ROOM, ...flat([2000, null, 2100, null, null]) })
+    await monitor.storage.history.putDay(rad.radiatorId, '2026-01-15', { kind: KIND_RADIATOR, ...flat([4000, 3500, null, null, null]) })
+
+    const series = [
+      `radiator_${rad.radiatorId}_output_w`,
+      `radiator_${rad.radiatorId}_delta_t_c`,
+      `radiator_${rad.radiatorId}_room_delta_t_c`,
+      `room_${room.roomId}_heat_input_w`,
+      `room_${room.roomId}_measured_w_per_c`,
+      'emitter_output_w',
+      'electricity_cost_per_h',
+      'heat_pump_power_w',
+    ]
+    const r = await app.inject({
+      method: 'POST',
+      url: '/mcp',
+      ...rpc('tools/call', { name: 'get_series', arguments: { series, start: '2026-01-15T06:00', end: '2026-01-15T08:00', interval_seconds: 3600 } }),
+    })
+    // Heating 06:00-07:00 only: MWT 37.5 in a 20 degC room gives 255 W from 1000 W at dT 50; 255 W over 16 K is 15 W/K.
+    expect(toolText(r).series).toEqual({
+      [series[0]]: [255, 0],
+      [series[1]]: [5, 5],
+      [series[2]]: [17.5, 17.5],
+      [series[3]]: [255, 0],
+      [series[4]]: [15, null],
+      emitter_output_w: [255, 0],
+      electricity_cost_per_h: [0.175, 0.005],
+      heat_pump_power_w: [650, 0],
+    })
+    expect(r.json().result.content[0].text).toContain(`"${series[0]}":[255.0,0.0]`)
+
+    const rooms = toolText(await app.inject({ method: 'POST', url: '/mcp', ...rpc('tools/call', { name: 'list_rooms' }) }))
+    expect(rooms.rooms[0].series).toContain(`room_${room.roomId}_heat_input_w`)
+    expect(rooms.rooms[0].series).not.toContain(`room_${room.roomId}_ufh_input_w`)
+    expect(rooms.rooms[0].radiators[0].series).toContain(`radiator_${rad.radiatorId}_output_w`)
+    const list = toolText(await app.inject({ method: 'POST', url: '/mcp', ...rpc('tools/call', { name: 'list_series' }) }))
+    expect(list.series.map((x: { id: string }) => x.id)).toEqual(expect.arrayContaining(['heating_setpoint_c', 'electricity_price', 'emitter_output_w', 'system_delta_t_c']))
   })
 
   it('reports argument problems as tool errors the model can act on', async () => {
