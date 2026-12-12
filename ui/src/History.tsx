@@ -4,6 +4,7 @@ import { useNavigate } from "react-router";
 import {
   HOME_COL,
   HOME_FIELDS,
+  fieldsMatch,
   modeSpans,
   toPlotData,
   todayISO,
@@ -156,10 +157,10 @@ function History() {
       }
       const body: HistoryResponse = await response.json();
 
-      if (body.fields && body.fields.join(",") !== FIELDS.join(",")) {
+      if (!fieldsMatch(body, FIELDS)) {
         // The record layout changed under us; charting by position would silently plot the
         // wrong quantities, so say so rather than draw something plausible and wrong.
-        setError(`Unexpected field order from the device: ${body.fields.join(", ")}`);
+        setError(`Unexpected field order from the device: ${body.fields?.join(", ")}`);
         setData(null);
         return;
       }
