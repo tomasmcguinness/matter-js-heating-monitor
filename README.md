@@ -28,8 +28,6 @@ npm run dev          # API on :8080 (tsx watch)
 npm run dev:ui       # UI on :5173, proxying /api, /ws and /mcp to :8080
 ```
 
-Set `HEATING_URL=http://<board-ip>` before `npm run dev:ui` to point the UI at a real ESP32 instead.
-
 ### Try it without hardware
 
 ```bash
