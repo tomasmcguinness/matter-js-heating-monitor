@@ -103,53 +103,6 @@ subs/<date>.ndjson               subscription log (Diagnostics page)
 matter/                          matter.js fabric + peer storage
 ```
 
-## Moving from the ESP32
-
-Three importers carry everything over. Run them with the server stopped. Each has `--dry-run`.
-
-1. **Dump the ESP32's NVS partition.** It holds the fabric's private keys, so keep the file safe; `*.bin` is git-ignored.
-
-   ```bash
-   esptool.py --chip esp32s3 -p <port> read_flash 0x10000 0xC000 nvs.bin
-   ```
-
-2. **Configuration:** the paired nodes (names, endpoints, device types), rooms (with their UFH shares), radiators and UFH manifolds (with their calibration points), the home's sensor picks, and the MQTT, emoncms, MyHeatPump and time settings.
-
-   ```bash
-   npm run import-nvs -- nvs.bin
-   ```
-
-3. **History:** copy the SD card's files somewhere (or mount the card), then:
-
-   ```bash
-   npm run import-sd -- /path/to/sdcard
-   ```
-
-   This imports the day files (`home-<date>`, `room-<id>/`, `rad-<id>/`), the heat balance (`balance/`) and the subscription logs (`subs/`). Home days in either record layout (version 2, or version 3 with the defrost flag) are read; version 2 days read back with the newer fields null. The COP totals and comfort caches (`cop-totals`, `comfort-days`) are rebuilt from the imported days on the next start, and the `sensor-*` files are skipped. Days already present are kept unless you pass `--overwrite`.
-
-4. **The Matter fabric**, so the devices keep working without being re-commissioned:
-
-   ```bash
-   npm run import-fabric -- nvs.bin --dry-run   # report only
-   ```
-
-   The dry run reports the fabric, whether the CA keys and IPK verify, which devices are advertising, and whether the ESP32 is still acting as controller.
-
-   **Power the ESP32 off, or reflash it.** Two controllers with the same identity on one fabric interfere with each other, so the import refuses to run while it can see the ESP32. Then run it for real:
-
-   ```bash
-   npm run import-fabric -- nvs.bin
-   ```
-
-   Add `--force` if this server already has a fabric of its own. That fabric is moved aside to `data/matter.bak-<time>`, and devices commissioned into it are lost to this server.
-
-5. **Start the server.** It connects to every device and subscribes.
-
-How the fabric import works:
-- It installs the firmware's root and intermediate CA and the same fabric: fabric ID 1, controller node ID 112233, IPK and vendor ID. It issues the controller a fresh operational certificate, because esp-matter regenerates its controller key at every boot, so there is no stored key to move.
-- It registers the firmware's devices as commissioned peers. Matter node IDs continue from the firmware's counter.
-- It works with esp-matter's default (test) credentials issuer, whose keys live in NVS. Builds that use NVS encryption or a custom issuer can't be imported.
-
 ## InfluxDB
 
 The **InfluxDB** section of the Settings page writes everything the history records to an InfluxDB bucket. It uses the v2 write API (`/api/v2/write`, gzip, second precision), so it works with InfluxDB 2, and with 1.8 and 3 through their compatibility endpoints. For 1.8, the bucket is `database/retention-policy`, the token is `username:password` and the organisation is left empty.
